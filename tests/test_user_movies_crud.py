@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
@@ -7,7 +8,11 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.db.crud import remove_user_movie, set_status
+from app.db.crud import (
+    get_highly_rated_movies,
+    remove_user_movie,
+    set_status,
+)
 from app.db.models import Base, User, UserMovie, UserTasteProfile
 
 
@@ -134,6 +139,42 @@ class UserMovieCrudTests(unittest.IsolatedAsyncioTestCase):
                 UserMovie,
                 {"user_id": 1, "tmdb_id": 400},
             )
+        )
+
+    async def test_highly_rated_movies_use_rating_then_added_at_and_limit(
+        self,
+    ) -> None:
+        for tmdb_id, rating in (
+            (1, 9),
+            (2, 10),
+            (3, 10),
+            (4, 10),
+            (5, 8),
+        ):
+            movie = await set_status(
+                self.session,
+                user_id=1,
+                tmdb_id=tmdb_id,
+                status="watched",
+                rating=rating,
+            )
+            movie.added_at = datetime(
+                2026,
+                1,
+                tmdb_id,
+                tzinfo=timezone.utc,
+            )
+        await self.session.flush()
+
+        movies = await get_highly_rated_movies(
+            self.session,
+            user_id=1,
+            limit=3,
+        )
+
+        self.assertEqual(
+            [movie.tmdb_id for movie in movies],
+            [4, 3, 2],
         )
 
 

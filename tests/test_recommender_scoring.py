@@ -1,4 +1,7 @@
+import asyncio
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from app.recommender_settings import (
     GENRE_SCORE_WEIGHT,
@@ -6,11 +9,13 @@ from app.recommender_settings import (
     PERSON_SCORE_WEIGHT,
     POPULARITY_SCORE_WEIGHT,
     QUALITY_SCORE_WEIGHT,
+    TOP_METADATA_CANDIDATES,
 )
 from app.services.recommender import (
     MovieSignals,
     TasteProfile,
     _candidate_allowed,
+    _score_and_rank_candidates,
     _score_components,
 )
 
@@ -89,6 +94,149 @@ class RecommenderScoringTests(unittest.TestCase):
             + POPULARITY_SCORE_WEIGHT,
             1.0,
         )
+
+
+class CandidateMetadataScoringTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_cheap_top_is_enriched_with_limited_concurrency(
+        self,
+    ) -> None:
+        client = _FakeMetadataClient()
+        candidates = [
+            {
+                "tmdb_id": tmdb_id,
+                "genre_ids": [18],
+                "vote_average": 7,
+                "vote_count": 1000,
+                "popularity": float(tmdb_id),
+            }
+            for tmdb_id in range(1, TOP_METADATA_CANDIDATES + 6)
+        ]
+        profile = TasteProfile(
+            directors={
+                str(tmdb_id): 1.0
+                for tmdb_id in range(1, TOP_METADATA_CANDIDATES + 6)
+            },
+            actors={},
+            keywords={},
+            mean_rating=7.0,
+        )
+
+        async def cache_metadata(
+            session: object,
+            tmdb_id: int,
+            directors: list[int],
+            top_cast: list[int],
+            keywords: list[int],
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                directors=f"[{tmdb_id}]",
+                top_cast="[]",
+                keywords="[]",
+            )
+
+        cached_tmdb_id = TOP_METADATA_CANDIDATES + 5
+
+        async def get_cached_metadata(
+            session: object,
+            tmdb_id: int,
+        ) -> SimpleNamespace | None:
+            if tmdb_id != cached_tmdb_id:
+                return None
+            return SimpleNamespace(
+                directors=f"[{tmdb_id}]",
+                top_cast="[]",
+                keywords="[]",
+            )
+
+        with (
+            patch(
+                "app.services.recommender.crud.get_movie_metadata",
+                new=AsyncMock(side_effect=get_cached_metadata),
+            ),
+            patch(
+                "app.services.recommender.crud.cache_movie_metadata",
+                new=AsyncMock(side_effect=cache_metadata),
+            ),
+        ):
+            ranked = await _score_and_rank_candidates(
+                session=object(),
+                tmdb_client=client,
+                candidates=candidates,
+                genre_preferences={"драма": 5},
+                taste_profile=profile,
+            )
+
+        expected_enriched_ids = set(
+            range(6, TOP_METADATA_CANDIDATES + 6)
+        )
+        self.assertEqual(
+            set(client.requested_tmdb_ids),
+            expected_enriched_ids - {cached_tmdb_id},
+        )
+        self.assertEqual(
+            len(client.requested_tmdb_ids),
+            TOP_METADATA_CANDIDATES - 1,
+        )
+        self.assertLessEqual(client.max_active_requests, 6)
+        self.assertGreater(client.max_active_requests, 1)
+        self.assertEqual(
+            {
+                int(movie["tmdb_id"])
+                for movie in ranked[:TOP_METADATA_CANDIDATES]
+            },
+            expected_enriched_ids,
+        )
+        self.assertTrue(
+            all(
+                movie["score_components"]["person"] == 0.0
+                and movie["score_components"]["keyword"] == 0.0
+                for movie in ranked[TOP_METADATA_CANDIDATES:]
+            )
+        )
+
+
+class _FakeMetadataClient:
+    def __init__(self) -> None:
+        self.requested_tmdb_ids: list[int] = []
+        self.active_requests = 0
+        self.max_active_requests = 0
+
+    async def get_movie_metadata(
+        self,
+        tmdb_id: int,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> dict[str, list[int]]:
+        self.requested_tmdb_ids.append(tmdb_id)
+        await asyncio.gather(
+            self._fetch_metadata_part(semaphore),
+            self._fetch_metadata_part(semaphore),
+        )
+        return {
+            "directors": [tmdb_id],
+            "top_cast": [],
+            "keywords": [],
+        }
+
+    async def _fetch_metadata_part(
+        self,
+        semaphore: asyncio.Semaphore | None,
+    ) -> None:
+        if semaphore is None:
+            await self._track_metadata_request()
+            return
+        async with semaphore:
+            await self._track_metadata_request()
+
+    async def _track_metadata_request(self) -> None:
+        self.active_requests += 1
+        self.max_active_requests = max(
+            self.max_active_requests,
+            self.active_requests,
+        )
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            self.active_requests -= 1
 
 
 if __name__ == "__main__":

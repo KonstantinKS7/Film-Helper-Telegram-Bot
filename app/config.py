@@ -18,6 +18,7 @@ class Settings:
     database_path: Path = DEFAULT_DATABASE_PATH
     tmdb_api_base_url: str = "https://api.themoviedb.org/3"
     tmdb_image_base_url: str = "https://image.tmdb.org/t/p/w500"
+    tmdb_proxy_url: str | None = None
 
     @property
     def database_url(self) -> str:
@@ -30,6 +31,7 @@ def get_settings() -> Settings:
     database_path = resolve_database_path(os.getenv("DATABASE_PATH", str(DEFAULT_DATABASE_PATH)))
     tmdb_api_base_url = os.getenv("TMDB_API_BASE_URL", "https://api.themoviedb.org/3")
     tmdb_image_base_url = os.getenv("TMDB_IMAGE_BASE_URL", "https://image.tmdb.org/t/p/w500")
+    tmdb_proxy_url = os.getenv("TMDB_PROXY_URL", "").strip() or None
 
     if not bot_token:
         raise RuntimeError("BOT_TOKEN is not set")
@@ -42,6 +44,7 @@ def get_settings() -> Settings:
         database_path=database_path,
         tmdb_api_base_url=tmdb_api_base_url,
         tmdb_image_base_url=tmdb_image_base_url,
+        tmdb_proxy_url=tmdb_proxy_url,
     )
 
 

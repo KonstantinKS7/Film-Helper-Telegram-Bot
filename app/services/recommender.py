@@ -1,9 +1,11 @@
+import asyncio
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import logging
 import math
+import time
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +25,8 @@ from app.recommender_settings import (
     LIKED_MOVIE_MIN_RATING,
     MAX_DISCOVER_PAGES,
     MAX_SCORING_CANDIDATES,
+    MAX_SIMILARITY_SEEDS,
+    METADATA_CONCURRENCY_LIMIT,
     MIN_CANDIDATE_POOL,
     PERSON_SCORE_WEIGHT,
     POPULARITY_SCORE_WEIGHT,
@@ -32,10 +36,13 @@ from app.recommender_settings import (
     RETRIEVAL_GENRE_MIN_SCORE,
     SCORE_NORMALIZATION_FLOOR,
     SHOWN_COOLDOWN_DAYS,
+    SIMILARITY_CONCURRENCY_LIMIT,
     SIMILARITY_MIN_LIKED_MOVIES,
+    SIMILARITY_REQUEST_RETRIES,
     TMDB_RATING_MAX,
+    TOP_METADATA_CANDIDATES,
 )
-from app.services.tmdb_client import TmdbClient
+from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +81,7 @@ async def get_recommendations(
         session,
         user_id,
         min_rating=LIKED_MOVIE_MIN_RATING,
+        limit=MAX_SIMILARITY_SEEDS,
     )
     client = tmdb_client or TmdbClient()
     liked_tmdb_ids = [movie.tmdb_id for movie in liked_movies]
@@ -133,9 +141,15 @@ async def get_recommendations(
     if not candidates:
         return []
 
+    taste_profile_started_at = time.perf_counter()
     taste_profile = await _get_or_build_taste_profile(
         session,
         client,
+        user_id,
+    )
+    logger.debug(
+        "Recommendation timing stage=taste_profile duration_ms=%.2f user_id=%s",
+        (time.perf_counter() - taste_profile_started_at) * 1000,
         user_id,
     )
     ranked = await _score_and_rank_candidates(
@@ -228,9 +242,40 @@ async def _candidate_pool_by_similar_movies(
     year_to: int | None,
 ) -> list[dict[str, Any]]:
     candidates_by_id: dict[int, dict[str, Any]] = {}
+    semaphore = asyncio.Semaphore(SIMILARITY_CONCURRENCY_LIMIT)
+    seed_started_at = time.perf_counter()
+    seed_results = await asyncio.gather(
+        *(
+            _get_similar_movies_with_retry(
+                tmdb_client=tmdb_client,
+                source_tmdb_id=source_tmdb_id,
+                semaphore=semaphore,
+            )
+            for source_tmdb_id in liked_tmdb_ids
+        ),
+        return_exceptions=True,
+    )
+    logger.debug(
+        "Recommendation timing stage=seed_requests duration_ms=%.2f seeds=%s",
+        (time.perf_counter() - seed_started_at) * 1000,
+        len(liked_tmdb_ids),
+    )
+    failed_seed_count = 0
 
-    for source_tmdb_id in liked_tmdb_ids:
-        similar_movies = await tmdb_client.get_similar_movies(source_tmdb_id)
+    for source_tmdb_id, seed_result in zip(liked_tmdb_ids, seed_results):
+        if isinstance(seed_result, asyncio.CancelledError):
+            raise seed_result
+        if isinstance(seed_result, BaseException):
+            failed_seed_count += 1
+            logger.warning(
+                "Similarity seed failed source=%s after %s attempts: %s",
+                source_tmdb_id,
+                SIMILARITY_REQUEST_RETRIES + 1,
+                seed_result,
+            )
+            continue
+
+        similar_movies = seed_result
         logger.debug(
             "Similarity raw candidates source=%s: %s",
             source_tmdb_id,
@@ -250,6 +295,21 @@ async def _candidate_pool_by_similar_movies(
                     int(existing["_source_rank"]),
                     source_rank,
                 )
+
+    logger.info(
+        "Similarity seeds completed total=%s successful=%s failed=%s "
+        "raw_candidates=%s",
+        len(liked_tmdb_ids),
+        len(liked_tmdb_ids) - failed_seed_count,
+        failed_seed_count,
+        len(candidates_by_id),
+    )
+    if (
+        liked_tmdb_ids
+        and failed_seed_count == len(liked_tmdb_ids)
+        and not candidates_by_id
+    ):
+        raise TmdbUnavailableError("All similarity seed requests failed")
 
     candidates = _filter_candidates(
         candidates=list(candidates_by_id.values()),
@@ -297,6 +357,30 @@ async def _candidate_pool_by_similar_movies(
         candidates.extend(discovery_candidates)
 
     return candidates[:MAX_SCORING_CANDIDATES]
+
+
+async def _get_similar_movies_with_retry(
+    tmdb_client: TmdbClient,
+    source_tmdb_id: int,
+    semaphore: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
+    for attempt in range(1, SIMILARITY_REQUEST_RETRIES + 2):
+        try:
+            async with semaphore:
+                return await tmdb_client.get_similar_movies(source_tmdb_id)
+        except TmdbUnavailableError as error:
+            if attempt > SIMILARITY_REQUEST_RETRIES:
+                raise
+            logger.warning(
+                "Similarity seed request failed source=%s attempt=%s/%s; "
+                "retrying: %s",
+                source_tmdb_id,
+                attempt,
+                SIMILARITY_REQUEST_RETRIES + 1,
+                error,
+            )
+
+    raise AssertionError("Similarity retry loop finished unexpectedly")
 
 
 async def _collect_discover_with_fallback(
@@ -359,6 +443,8 @@ async def _collect_discover_candidates(
 
     candidates_by_id: dict[int, dict[str, Any]] = {}
     ignored_ids = preexisting_ids or set()
+    discover_started_at = time.perf_counter()
+    requested_pages = 0
 
     for page in range(1, MAX_DISCOVER_PAGES + 1):
         if page == BASE_DISCOVER_PAGES + 1:
@@ -377,6 +463,7 @@ async def _collect_discover_candidates(
             year_to=year_to,
             page=page,
         )
+        requested_pages += 1
         for candidate in discover_page.movies:
             candidate_id = int(candidate["tmdb_id"])
             if candidate_id in ignored_ids or candidate_id in candidates_by_id:
@@ -408,6 +495,14 @@ async def _collect_discover_candidates(
         if discover_page.page >= discover_page.total_pages:
             break
 
+    logger.debug(
+        "Recommendation timing stage=discover duration_ms=%.2f genres=%s "
+        "pages=%s candidates=%s",
+        (time.perf_counter() - discover_started_at) * 1000,
+        genre_ids,
+        requested_pages,
+        len(candidates_by_id),
+    )
     return list(candidates_by_id.values())
 
 
@@ -418,11 +513,7 @@ async def _get_or_fetch_movie_signals(
 ) -> MovieSignals:
     cached = await crud.get_movie_metadata(session, tmdb_id)
     if cached is not None:
-        return MovieSignals(
-            directors=tuple(_parse_id_list(cached.directors)),
-            actors=tuple(_parse_id_list(cached.top_cast)),
-            keywords=tuple(_parse_id_list(cached.keywords)),
-        )
+        return _movie_signals_from_metadata(cached)
 
     payload = await tmdb_client.get_movie_metadata(tmdb_id)
     metadata = await crud.cache_movie_metadata(
@@ -432,11 +523,7 @@ async def _get_or_fetch_movie_signals(
         top_cast=payload.get("top_cast", []),
         keywords=payload.get("keywords", []),
     )
-    return MovieSignals(
-        directors=tuple(_parse_id_list(metadata.directors)),
-        actors=tuple(_parse_id_list(metadata.top_cast)),
-        keywords=tuple(_parse_id_list(metadata.keywords)),
-    )
+    return _movie_signals_from_metadata(metadata)
 
 
 async def _get_or_build_taste_profile(
@@ -518,32 +605,161 @@ async def _score_and_rank_candidates(
     )
     max_popularity = max(max_popularity, SCORE_NORMALIZATION_FLOOR)
 
+    cheap_scoring_started_at = time.perf_counter()
     for movie in candidates:
-        signals = await _get_or_fetch_movie_signals(
-            session,
-            tmdb_client,
-            int(movie["tmdb_id"]),
+        components = _cheap_score_components(
+            movie=movie,
+            genre_scores_by_id=genre_scores_by_id,
+            max_popularity=max_popularity,
         )
+        movie["score_components"] = components
+        movie["score"] = _weighted_score(components)
+
+    candidates.sort(key=lambda movie: float(movie.get("score") or 0), reverse=True)
+    cheap_scoring_ms = (time.perf_counter() - cheap_scoring_started_at) * 1000
+    metadata_candidates = candidates[:TOP_METADATA_CANDIDATES]
+    tail_candidates = candidates[TOP_METADATA_CANDIDATES:]
+
+    metadata_started_at = time.perf_counter()
+    signals_by_tmdb_id, cache_hits, fetched_count = await _load_candidate_signals(
+        session=session,
+        tmdb_client=tmdb_client,
+        candidates=metadata_candidates,
+    )
+    metadata_ms = (time.perf_counter() - metadata_started_at) * 1000
+    logger.debug(
+        "Recommendation timing stage=metadata duration_ms=%.2f candidates=%s "
+        "cache_hits=%s fetched=%s concurrency=%s",
+        metadata_ms,
+        len(metadata_candidates),
+        cache_hits,
+        fetched_count,
+        METADATA_CONCURRENCY_LIMIT,
+    )
+
+    full_scoring_started_at = time.perf_counter()
+    for movie in metadata_candidates:
+        tmdb_id = int(movie["tmdb_id"])
         components = _score_components(
             movie=movie,
-            signals=signals,
+            signals=signals_by_tmdb_id[tmdb_id],
             genre_scores_by_id=genre_scores_by_id,
             taste_profile=taste_profile,
             max_popularity=max_popularity,
         )
         movie["score_components"] = components
-        movie["score"] = sum(
-            (
-                components["genre"] * GENRE_SCORE_WEIGHT,
-                components["person"] * PERSON_SCORE_WEIGHT,
-                components["keyword"] * KEYWORD_SCORE_WEIGHT,
-                components["quality"] * QUALITY_SCORE_WEIGHT,
-                components["popularity"] * POPULARITY_SCORE_WEIGHT,
-            )
-        )
+        movie["score"] = _weighted_score(components)
 
-    candidates.sort(key=lambda movie: float(movie.get("score") or 0), reverse=True)
-    return candidates
+    metadata_candidates.sort(
+        key=lambda movie: float(movie.get("score") or 0),
+        reverse=True,
+    )
+    full_scoring_ms = (time.perf_counter() - full_scoring_started_at) * 1000
+    logger.debug(
+        "Recommendation timing stage=scoring duration_ms=%.2f cheap_ms=%.2f "
+        "full_ms=%.2f candidates=%s full_candidates=%s",
+        cheap_scoring_ms + full_scoring_ms,
+        cheap_scoring_ms,
+        full_scoring_ms,
+        len(candidates),
+        len(metadata_candidates),
+    )
+    return metadata_candidates + tail_candidates
+
+
+async def _load_candidate_signals(
+    session: AsyncSession,
+    tmdb_client: TmdbClient,
+    candidates: list[dict[str, Any]],
+) -> tuple[dict[int, MovieSignals], int, int]:
+    signals_by_tmdb_id: dict[int, MovieSignals] = {}
+    missing_tmdb_ids: list[int] = []
+
+    for movie in candidates:
+        tmdb_id = int(movie["tmdb_id"])
+        cached = await crud.get_movie_metadata(session, tmdb_id)
+        if cached is None:
+            missing_tmdb_ids.append(tmdb_id)
+            continue
+        signals_by_tmdb_id[tmdb_id] = _movie_signals_from_metadata(cached)
+
+    semaphore = asyncio.Semaphore(METADATA_CONCURRENCY_LIMIT)
+    fetched_payloads = await asyncio.gather(
+        *(
+            _fetch_candidate_metadata(
+                tmdb_client=tmdb_client,
+                tmdb_id=tmdb_id,
+                semaphore=semaphore,
+            )
+            for tmdb_id in missing_tmdb_ids
+        )
+    )
+    for tmdb_id, payload in zip(missing_tmdb_ids, fetched_payloads):
+        metadata = await crud.cache_movie_metadata(
+            session,
+            tmdb_id,
+            directors=payload.get("directors", []),
+            top_cast=payload.get("top_cast", []),
+            keywords=payload.get("keywords", []),
+        )
+        signals_by_tmdb_id[tmdb_id] = _movie_signals_from_metadata(metadata)
+
+    return (
+        signals_by_tmdb_id,
+        len(candidates) - len(missing_tmdb_ids),
+        len(missing_tmdb_ids),
+    )
+
+
+async def _fetch_candidate_metadata(
+    tmdb_client: TmdbClient,
+    tmdb_id: int,
+    semaphore: asyncio.Semaphore,
+) -> dict[str, list[int]]:
+    return await tmdb_client.get_movie_metadata(
+        tmdb_id,
+        semaphore=semaphore,
+    )
+
+
+def _movie_signals_from_metadata(metadata: Any) -> MovieSignals:
+    return MovieSignals(
+        directors=tuple(_parse_id_list(metadata.directors)),
+        actors=tuple(_parse_id_list(metadata.top_cast)),
+        keywords=tuple(_parse_id_list(metadata.keywords)),
+    )
+
+
+def _cheap_score_components(
+    movie: dict[str, Any],
+    genre_scores_by_id: dict[int, int],
+    max_popularity: float,
+) -> dict[str, float]:
+    return {
+        "genre": _genre_score(movie.get("genre_ids", []), genre_scores_by_id),
+        "person": 0.0,
+        "keyword": 0.0,
+        "quality": _quality_score(
+            float(movie.get("vote_average") or 0),
+            int(movie.get("vote_count") or 0),
+        ),
+        "popularity": _popularity_score(
+            float(movie.get("popularity") or 0),
+            max_popularity,
+        ),
+    }
+
+
+def _weighted_score(components: dict[str, float]) -> float:
+    return sum(
+        (
+            components["genre"] * GENRE_SCORE_WEIGHT,
+            components["person"] * PERSON_SCORE_WEIGHT,
+            components["keyword"] * KEYWORD_SCORE_WEIGHT,
+            components["quality"] * QUALITY_SCORE_WEIGHT,
+            components["popularity"] * POPULARITY_SCORE_WEIGHT,
+        )
+    )
 
 
 def _score_components(

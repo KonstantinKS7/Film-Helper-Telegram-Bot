@@ -227,16 +227,21 @@ async def get_highly_rated_movies(
     session: AsyncSession,
     user_id: int,
     min_rating: int = LIKED_MOVIE_MIN_RATING,
+    limit: int | None = None,
 ) -> list[UserMovie]:
-    result = await session.execute(
+    query = (
         select(UserMovie)
         .where(
             UserMovie.user_id == user_id,
             UserMovie.status == "watched",
             UserMovie.rating >= min_rating,
         )
-        .order_by(UserMovie.rating.desc(), UserMovie.updated_at.desc()),
+        .order_by(UserMovie.rating.desc(), UserMovie.added_at.desc())
     )
+    if limit is not None:
+        query = query.limit(limit)
+
+    result = await session.execute(query)
     return list(result.scalars().all())
 
 

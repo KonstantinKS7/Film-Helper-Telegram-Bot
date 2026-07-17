@@ -38,6 +38,7 @@ class TmdbClient:
         self.api_key = api_key or settings.tmdb_api_key
         self.base_url = settings.tmdb_api_base_url
         self.image_base_url = settings.tmdb_image_base_url
+        self.proxy_url = settings.tmdb_proxy_url
 
     async def search_movie(self, query: str) -> list[dict[str, Any]]:
         payload = await self._get(
@@ -130,10 +131,20 @@ class TmdbClient:
             total_pages=int(payload.get("total_pages") or page),
         )
 
-    async def get_movie_metadata(self, tmdb_id: int) -> dict[str, list[int]]:
+    async def get_movie_metadata(
+        self,
+        tmdb_id: int,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> dict[str, list[int]]:
         credits_payload, keywords_payload = await asyncio.gather(
-            self._get(f"/movie/{tmdb_id}/credits"),
-            self._get(f"/movie/{tmdb_id}/keywords"),
+            self._get_with_semaphore(
+                f"/movie/{tmdb_id}/credits",
+                semaphore,
+            ),
+            self._get_with_semaphore(
+                f"/movie/{tmdb_id}/keywords",
+                semaphore,
+            ),
         )
         directors = [
             int(person["id"])
@@ -160,6 +171,16 @@ class TmdbClient:
             "top_cast": list(dict.fromkeys(top_cast)),
             "keywords": list(dict.fromkeys(keywords)),
         }
+
+    async def _get_with_semaphore(
+        self,
+        path: str,
+        semaphore: asyncio.Semaphore | None,
+    ) -> dict[str, Any]:
+        if semaphore is None:
+            return await self._get(path)
+        async with semaphore:
+            return await self._get(path)
 
     async def get_similar_movies(self, tmdb_id: int) -> list[dict[str, Any]]:
         payload = await self._get(
@@ -193,11 +214,15 @@ class TmdbClient:
             request_params.update(params)
         request_params["include_adult"] = "false"
 
+        client_options: dict[str, Any] = {
+            "base_url": self.base_url,
+            "timeout": TMDB_REQUEST_TIMEOUT_SECONDS,
+        }
+        if self.proxy_url:
+            client_options["proxy"] = self.proxy_url
+
         try:
-            async with httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=TMDB_REQUEST_TIMEOUT_SECONDS,
-            ) as client:
+            async with httpx.AsyncClient(**client_options) as client:
                 response = await client.get(path, params=request_params)
         except httpx.TimeoutException as error:
             logger.warning("TMDB request timed out: %s", path)
