@@ -19,6 +19,7 @@ if (-not (Test-Path $Python)) {
     app\keyboards\menu.py `
     app\keyboards\inline.py `
     app\handlers\onboarding.py `
+    app\handlers\admin.py `
     app\handlers\add_movie.py `
     app\handlers\my_lists.py `
     app\handlers\recommend.py `
@@ -27,6 +28,7 @@ if (-not (Test-Path $Python)) {
     app\services\tmdb_client.py `
     app\services\recommender.py `
     app\services\recommendation_sessions.py `
+    app\middlewares\user_identity.py `
     app\ui\movie_cards.py `
     scripts\migrate_user_movies.py
 

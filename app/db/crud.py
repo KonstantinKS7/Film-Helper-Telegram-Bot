@@ -45,6 +45,34 @@ async def get_or_create_user(
     return user
 
 
+async def update_user_identity(
+    session: AsyncSession,
+    user_id: int,
+    username: str | None,
+    first_name: str | None,
+) -> User:
+    user = await session.get(User, user_id)
+    if user is None:
+        user = User(
+            user_id=user_id,
+            username=username,
+            first_name=first_name,
+        )
+        session.add(user)
+        await session.flush()
+    else:
+        user.username = username
+        user.first_name = first_name
+    return user
+
+
+async def get_all_users(session: AsyncSession) -> list[User]:
+    result = await session.execute(
+        select(User).order_by(User.created_at.asc(), User.user_id.asc())
+    )
+    return list(result.scalars().all())
+
+
 async def has_genre_preferences(session: AsyncSession, user_id: int) -> bool:
     result = await session.execute(
         select(UserGenrePreference.user_id).where(

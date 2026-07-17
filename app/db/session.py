@@ -17,12 +17,7 @@ async def create_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         if engine.url.get_backend_name().startswith("sqlite"):
-            result = await conn.execute(text("PRAGMA table_info(users)"))
-            existing_columns = {row[1] for row in result.fetchall()}
-            if "year_filter_from" not in existing_columns:
-                await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_from INTEGER"))
-            if "year_filter_to" not in existing_columns:
-                await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_to INTEGER"))
+            await _migrate_user_columns(conn)
             movie_cache_result = await conn.execute(text("PRAGMA table_info(movies_cache)"))
             movie_cache_columns = {
                 row[1] for row in movie_cache_result.fetchall()
@@ -32,6 +27,25 @@ async def create_db() -> None:
                     text("ALTER TABLE movies_cache ADD COLUMN tmdb_rating FLOAT")
                 )
             await _migrate_shown_recommendations(conn)
+
+
+async def _migrate_user_columns(conn) -> None:
+    result = await conn.execute(text("PRAGMA table_info(users)"))
+    existing_columns = {row[1] for row in result.fetchall()}
+    columns = {
+        "year_filter_from": "INTEGER",
+        "year_filter_to": "INTEGER",
+        "username": "VARCHAR(255)",
+        "first_name": "VARCHAR(255)",
+    }
+    for column_name, column_type in columns.items():
+        if column_name not in existing_columns:
+            await conn.execute(
+                text(
+                    f"ALTER TABLE users ADD COLUMN "
+                    f"{column_name} {column_type}"
+                )
+            )
 
 
 async def _migrate_shown_recommendations(conn) -> None:

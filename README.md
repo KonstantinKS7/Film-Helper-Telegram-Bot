@@ -28,6 +28,7 @@ copy .env.example .env
 
 - `BOT_TOKEN` - токен Telegram-бота
 - `TMDB_API_KEY` - API-ключ TMDB
+- `ADMIN_ID` - Telegram user ID администратора, которому доступна `/users`
 - `DATABASE_PATH` - путь к SQLite-файлу; относительный путь разрешается от корня проекта
 - `TMDB_PROXY_URL` - необязательный HTTP/SOCKS-прокси для запросов к TMDB
 

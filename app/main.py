@@ -5,7 +5,8 @@ from aiogram import Bot, Dispatcher
 
 from app.config import get_settings
 from app.db.session import create_db
-from app.handlers import add_movie, help, menu, my_lists, onboarding, recommend
+from app.handlers import admin, add_movie, help, menu, my_lists, onboarding, recommend
+from app.middlewares.user_identity import UserIdentityMiddleware
 
 
 async def main() -> None:
@@ -17,6 +18,10 @@ async def main() -> None:
 
     bot = Bot(token=settings.bot_token)
     dp = Dispatcher()
+    user_identity_middleware = UserIdentityMiddleware()
+    dp.message.outer_middleware(user_identity_middleware)
+    dp.callback_query.outer_middleware(user_identity_middleware)
+    dp.include_router(admin.router)
     dp.include_router(onboarding.router)
     dp.include_router(my_lists.router)
     dp.include_router(add_movie.router)
