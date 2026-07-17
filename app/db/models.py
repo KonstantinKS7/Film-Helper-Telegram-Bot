@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -180,6 +181,11 @@ class UserTasteProfile(Base):
 class ShownRecommendation(Base):
     __tablename__ = "shown_recommendations"
     __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "tmdb_id",
+            name="uq_shown_recommendations_user_tmdb",
+        ),
         Index("ix_shown_recommendations_user_tmdb", "user_id", "tmdb_id"),
     )
 
@@ -190,7 +196,7 @@ class ShownRecommendation(Base):
         nullable=False,
     )
     tmdb_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
-    shown_at: Mapped[datetime] = mapped_column(
+    last_shown_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,

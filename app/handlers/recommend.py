@@ -7,30 +7,31 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from app.constants import GENRE_NAME_BY_ID
-from app.db.crud import (
-    add_shown_recommendations,
-    cache_movie,
-    get_or_create_user,
-    get_user_year_filter,
-    set_status,
-    set_user_year_filter,
-)
+from app.db import crud
+from app.db.models import RecommendationSession
 from app.db.session import async_session
-from app.handlers.add_movie import ask_movie_rating
+from app.keyboards.inline import (
+    RecommendationCallback,
+    recommendation_end_keyboard,
+    recommendation_keyboard,
+    recommendation_rating_keyboard,
+)
 from app.recommender_settings import (
     MAX_FILTER_YEAR,
     MIN_FILTER_YEAR,
-    RECOMMENDATION_BATCH_SIZE,
+    MOVIE_RATING_MAX,
+    MOVIE_RATING_MIN,
 )
-from app.services.recommender import get_recommendations
-from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
+from app.services.recommendation_sessions import (
+    get_active_recommendation_session,
+    get_or_build_recommendation_session,
+    session_pool,
+)
+from app.services.tmdb_client import TmdbUnavailableError
+from app.ui.movie_cards import edit_movie_card, send_movie_card
 
 
 router = Router(name="recommend")
-
-TELEGRAM_CAPTION_LIMIT = 1024
-SHORT_OVERVIEW_LIMIT = 180
 
 
 class RecommendFilterStates(StatesGroup):
@@ -56,34 +57,44 @@ async def cmd_reset_year_filter(message: Message) -> None:
         await message.answer("Не удалось определить пользователя Telegram.")
         return
     async with async_session() as session:
-        await get_or_create_user(session, message.from_user.id, message.from_user.username)
-        await set_user_year_filter(session, message.from_user.id, None, None)
+        await crud.get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.username,
+        )
+        await crud.set_user_year_filter(session, message.from_user.id, None, None)
         await session.commit()
-    await message.answer("Фильтр по годам сброшен.")
+    await message.answer("Фильтр по годам сброшен. Текущая подборка очищена.")
 
 
 @router.callback_query(F.data == "recommend")
 async def callback_recommend(callback: CallbackQuery) -> None:
-    if callback.message is not None and callback.from_user is not None:
-        await start_recommend_flow_for_user(
-            callback.message,
-            callback.from_user.id,
-            callback.from_user.username,
-        )
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
     await callback.answer()
+    await start_recommend_flow_for_user(
+        callback.message,
+        callback.from_user.id,
+        callback.from_user.username,
+    )
 
 
 @router.callback_query(F.data == "yf:none")
 async def callback_recommend_without_filter(callback: CallbackQuery) -> None:
-    if callback.message is not None and callback.from_user is not None:
-        await send_recommendations(
-            callback.message,
-            year_from=None,
-            year_to=None,
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-        )
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
     await callback.answer()
+    await callback.message.edit_text("Подбираю рекомендации без фильтра по годам...")
+    await send_recommendation_carousel(
+        callback.message,
+        year_from=None,
+        year_to=None,
+        user_id=callback.from_user.id,
+        username=callback.from_user.username,
+        status_message=callback.message,
+    )
 
 
 @router.callback_query(F.data == "yf:set")
@@ -93,25 +104,6 @@ async def callback_set_year_filter(callback: CallbackQuery, state: FSMContext) -
         await callback.message.answer(
             "Введи диапазон лет в формате 2015-2023 или фразу вроде «после 2010»."
         )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "more_recs")
-async def callback_more_recommendations(callback: CallbackQuery) -> None:
-    if callback.message is None or callback.from_user is None:
-        await callback.answer()
-        return
-
-    async with async_session() as session:
-        year_from, year_to = await get_user_year_filter(session, callback.from_user.id)
-
-    await send_recommendations(
-        callback.message,
-        year_from=year_from,
-        year_to=year_to,
-        user_id=callback.from_user.id,
-        username=callback.from_user.username,
-    )
     await callback.answer()
 
 
@@ -128,13 +120,21 @@ async def handle_year_filter_input(message: Message, state: FSMContext) -> None:
 
     year_from, year_to = parsed
     async with async_session() as session:
-        await get_or_create_user(session, message.from_user.id, message.from_user.username)
-        await set_user_year_filter(session, message.from_user.id, year_from, year_to)
+        await crud.get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.username,
+        )
+        await crud.set_user_year_filter(
+            session,
+            message.from_user.id,
+            year_from,
+            year_to,
+        )
         await session.commit()
 
     await state.clear()
-    await message.answer(f"Фильтр сохранён: {format_year_filter(year_from, year_to)}.")
-    await send_recommendations(
+    await send_recommendation_carousel(
         message,
         year_from=year_from,
         year_to=year_to,
@@ -143,118 +143,145 @@ async def handle_year_filter_input(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("w:"))
-async def callback_recommendation_watched(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None or callback.data is None:
-        await callback.answer()
-        return
-
-    tmdb_id = _extract_tmdb_id(callback.data)
-    try:
-        movie = await TmdbClient().get_movie_details(tmdb_id)
-    except TmdbUnavailableError:
-        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
-        await callback.answer()
-        return
-    if not movie:
-        await callback.message.answer("Не удалось получить данные фильма для оценки.")
+@router.callback_query(RecommendationCallback.filter())
+async def callback_recommendation_carousel(
+    callback: CallbackQuery,
+    callback_data: RecommendationCallback,
+) -> None:
+    if callback.message is None or callback.from_user is None:
         await callback.answer()
         return
 
     async with async_session() as session:
-        await cache_movie(session, movie)
-        await session.commit()
-
-    await ask_movie_rating(callback.message, state, movie)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("p:"))
-async def callback_recommendation_plan(callback: CallbackQuery) -> None:
-    if callback.message is None or callback.from_user is None or callback.data is None:
-        await callback.answer()
-        return
-
-    tmdb_id = _extract_tmdb_id(callback.data)
-    try:
-        movie = await TmdbClient().get_movie_details(tmdb_id)
-    except TmdbUnavailableError:
-        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
-        await callback.answer()
-        return
-    if not movie:
-        await callback.message.answer("Не удалось добавить фильм в планы: TMDB не вернул данные.")
-        await callback.answer()
-        return
-
-    async with async_session() as session:
-        await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-        await cache_movie(session, movie)
-        try:
-            await set_status(
-                session,
-                callback.from_user.id,
-                tmdb_id,
-                status="planned",
-            )
-        except ValueError:
-            await session.rollback()
-            await callback.answer(
-                "Просмотренный фильм нельзя вернуть в планы.",
-                show_alert=True,
-            )
-            return
-        await session.commit()
-
-    await callback.answer("Добавлено в планы")
-    await callback.message.answer(f"Добавил в планы: «{movie.get('title', 'Фильм')}».")
-
-
-@router.callback_query(F.data.startswith("d:"))
-async def callback_recommendation_dislike(callback: CallbackQuery) -> None:
-    if callback.message is None or callback.from_user is None or callback.data is None:
-        await callback.answer()
-        return
-
-    tmdb_id = _extract_tmdb_id(callback.data)
-    try:
-        movie = await TmdbClient().get_movie_details(tmdb_id)
-    except TmdbUnavailableError:
-        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
-        await callback.answer()
-        return
-    async with async_session() as session:
-        await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
-        if movie:
-            await cache_movie(session, movie)
-        await set_status(
+        recommendation_session = await get_active_recommendation_session(
             session,
             callback.from_user.id,
-            tmdb_id,
-            status="disliked",
         )
-        await session.commit()
+        if not _callback_is_current(recommendation_session, callback_data):
+            await session.commit()
+            await callback.answer("Эта карточка устарела. Открой актуальную подборку.")
+            return
 
-    await callback.message.edit_reply_markup(reply_markup=None)
-    await callback.answer("Больше не будем рекомендовать")
-    await callback.message.answer("Не рекомендуем этот фильм больше.")
+        pool = session_pool(recommendation_session)
+        if callback_data.action == "r":
+            await session.commit()
+            await callback.answer("Собираю новую подборку...")
+            await _rebuild_carousel(
+                callback.message,
+                callback.from_user.id,
+                callback.from_user.username,
+                recommendation_session,
+            )
+            return
 
+        excluded_ids = await crud.get_user_movie_ids(
+            session,
+            callback.from_user.id,
+        )
+        if _current_movie_is_excluded(pool, callback_data.cursor, excluded_ids):
+            target_cursor = _next_available_cursor(
+                pool,
+                excluded_ids,
+                callback_data.cursor + 1,
+            )
+            moved = await crud.compare_and_set_recommendation_cursor(
+                session,
+                callback.from_user.id,
+                callback_data.token,
+                callback_data.cursor,
+                target_cursor,
+            )
+            if not moved:
+                await session.rollback()
+                await callback.answer("Карточка уже обновилась.")
+                return
+            await session.commit()
+            await callback.answer("Фильм уже отмечен — показываю следующий.")
+            await _edit_carousel_position(
+                callback.message,
+                callback.from_user.id,
+                callback_data.token,
+                pool,
+                target_cursor,
+            )
+            return
 
-@router.callback_query(F.data.startswith("exp:"))
-async def callback_expand_overview(callback: CallbackQuery) -> None:
-    await update_recommendation_caption(callback, expanded=True)
+        if callback_data.action == "i":
+            await callback.answer()
+            return
+        if callback_data.action == "w":
+            await callback.message.edit_reply_markup(
+                reply_markup=recommendation_rating_keyboard(
+                    callback_data.token,
+                    callback_data.cursor,
+                )
+            )
+            await callback.answer("Выбери оценку от 0 до 10")
+            return
+        if callback_data.action == "c":
+            await callback.message.edit_reply_markup(
+                reply_markup=recommendation_keyboard(
+                    callback_data.token,
+                    callback_data.cursor,
+                    len(pool),
+                )
+            )
+            await callback.answer()
+            return
+        if callback_data.action in {"b", "n"}:
+            target_cursor = _navigation_target(
+                pool,
+                excluded_ids,
+                callback_data.cursor,
+                callback_data.action,
+            )
+            if target_cursor == callback_data.cursor:
+                await callback.answer("Других фильмов в эту сторону нет.")
+                return
+            moved = await crud.compare_and_set_recommendation_cursor(
+                session,
+                callback.from_user.id,
+                callback_data.token,
+                callback_data.cursor,
+                target_cursor,
+            )
+            if not moved:
+                await session.rollback()
+                await callback.answer("Карточка уже обновилась.")
+                return
+            await session.commit()
+            await callback.answer()
+            await _edit_carousel_position(
+                callback.message,
+                callback.from_user.id,
+                callback_data.token,
+                pool,
+                target_cursor,
+            )
+            return
+        if callback_data.action in {"p", "d", "v"}:
+            await _apply_movie_action(
+                callback,
+                callback_data,
+                session,
+                recommendation_session,
+                pool,
+                excluded_ids,
+            )
+            return
 
-
-@router.callback_query(F.data.startswith("col:"))
-async def callback_collapse_overview(callback: CallbackQuery) -> None:
-    await update_recommendation_caption(callback, expanded=False)
+        await callback.answer("Неизвестное действие")
 
 
 async def start_recommend_flow(message: Message) -> None:
     if message.from_user is None:
         await message.answer("Не удалось определить пользователя Telegram.")
         return
-    await start_recommend_flow_for_user(message, message.from_user.id, message.from_user.username)
+    await start_recommend_flow_for_user(
+        message,
+        message.from_user.id,
+        message.from_user.username,
+    )
 
 
 async def start_recommend_flow_for_user(
@@ -263,12 +290,12 @@ async def start_recommend_flow_for_user(
     username: str | None,
 ) -> None:
     async with async_session() as session:
-        await get_or_create_user(session, user_id, username)
-        year_from, year_to = await get_user_year_filter(session, user_id)
+        await crud.get_or_create_user(session, user_id, username)
+        year_from, year_to = await crud.get_user_year_filter(session, user_id)
         await session.commit()
 
     if year_from is not None or year_to is not None:
-        await send_recommendations(
+        await send_recommendation_carousel(
             message,
             year_from=year_from,
             year_to=year_to,
@@ -283,107 +310,275 @@ async def start_recommend_flow_for_user(
     )
 
 
-async def send_recommendations(
+async def send_recommendation_carousel(
     message: Message,
     year_from: int | None,
     year_to: int | None,
-    user_id: int | None = None,
-    username: str | None = None,
+    user_id: int,
+    username: str | None,
+    *,
+    status_message: Message | None = None,
 ) -> None:
-    if user_id is None and message.from_user is None:
-        await message.answer("Не удалось определить пользователя Telegram.")
-        return
-    if user_id is None and message.from_user is not None:
-        user_id = message.from_user.id
-        username = message.from_user.username
-
     filter_text = format_year_filter(year_from, year_to)
-    status_message = await message.answer(f"Подбираю рекомендации ({filter_text})...")
+    status = status_message or await message.answer(
+        f"Подбираю рекомендации ({filter_text})..."
+    )
     try:
         async with async_session() as session:
-            await get_or_create_user(session, user_id, username)
-            recommendations = await get_recommendations(
+            await crud.get_or_create_user(session, user_id, username)
+            recommendation_session = await get_or_build_recommendation_session(
                 session,
                 user_id,
-                top_n=RECOMMENDATION_BATCH_SIZE,
-                year_from=year_from,
-                year_to=year_to,
+                year_from,
+                year_to,
             )
+            pool = session_pool(recommendation_session)
+            excluded_ids = await crud.get_user_movie_ids(session, user_id)
+            cursor = _next_available_cursor(
+                pool,
+                excluded_ids,
+                recommendation_session.cursor,
+            )
+            recommendation_session.cursor = cursor
             await session.commit()
     except TmdbUnavailableError:
-        await status_message.edit_text(
+        await status.edit_text(
             "TMDB сейчас недоступен. Это временная ошибка внешнего сервиса — "
             "попробуй получить рекомендации позже."
         )
         return
 
-    if not recommendations:
-        if year_from is not None or year_to is not None:
-            await status_message.edit_text(
-                "По этому диапазону лет ничего не нашлось, либо ты уже видел все подходящие варианты. "
-                "Попробуй расширить диапазон через /recommend_filters или сбросить фильтр командой "
-                "/reset_year_filter."
+    if not pool:
+        await status.edit_text(_empty_recommendations_text(year_from, year_to))
+        return
+
+    await status.delete()
+    if cursor >= len(pool):
+        await send_movie_card(
+            message,
+            None,
+            caption="Подборка закончилась.",
+            reply_markup=recommendation_end_keyboard(
+                recommendation_session.session_token,
+                cursor,
+            ),
+        )
+        return
+
+    await send_movie_card(
+        message,
+        pool[cursor],
+        reply_markup=recommendation_keyboard(
+            recommendation_session.session_token,
+            cursor,
+            len(pool),
+        ),
+    )
+    await _record_actual_show(user_id, int(pool[cursor]["tmdb_id"]))
+
+
+async def _rebuild_carousel(
+    message: Message,
+    user_id: int,
+    username: str | None,
+    previous_session: RecommendationSession,
+) -> None:
+    await edit_movie_card(
+        message,
+        None,
+        caption="Собираю и ранжирую новую подборку...",
+        reply_markup=None,
+    )
+    async with async_session() as session:
+        year_from, year_to = await crud.get_user_year_filter(session, user_id)
+        try:
+            recommendation_session = await get_or_build_recommendation_session(
+                session,
+                user_id,
+                year_from,
+                year_to,
+                force_rebuild=True,
+            )
+            pool = session_pool(recommendation_session)
+            excluded_ids = await crud.get_user_movie_ids(session, user_id)
+            cursor = _next_available_cursor(pool, excluded_ids, 0)
+            recommendation_session.cursor = cursor
+            await session.commit()
+        except TmdbUnavailableError:
+            await session.rollback()
+            await edit_movie_card(
+                message,
+                None,
+                caption="TMDB сейчас недоступен. Попробуй обновить подборку позже.",
+                reply_markup=recommendation_end_keyboard(
+                    previous_session.session_token,
+                    previous_session.cursor,
+                ),
             )
             return
-        await status_message.edit_text(
-            "Пока не получилось собрать рекомендации. Добавь несколько фильмов через /add, "
-            "обнови профиль через /retake_survey или попробуй позже."
+
+    await _edit_carousel_position(
+        message,
+        user_id,
+        recommendation_session.session_token,
+        pool,
+        cursor,
+    )
+
+
+async def _apply_movie_action(
+    callback: CallbackQuery,
+    callback_data: RecommendationCallback,
+    session,
+    recommendation_session: RecommendationSession,
+    pool: list[dict[str, Any]],
+    excluded_ids: set[int],
+) -> None:
+    if callback_data.cursor >= len(pool):
+        await callback.answer("Подборка уже закончилась.")
+        return
+    if callback_data.action == "v" and not (
+        MOVIE_RATING_MIN <= callback_data.value <= MOVIE_RATING_MAX
+    ):
+        await callback.answer("Оценка должна быть от 0 до 10.")
+        return
+
+    movie = pool[callback_data.cursor]
+    tmdb_id = int(movie["tmdb_id"])
+    next_cursor = _next_available_cursor(
+        pool,
+        excluded_ids | {tmdb_id},
+        callback_data.cursor + 1,
+    )
+    moved = await crud.compare_and_set_recommendation_cursor(
+        session,
+        callback.from_user.id,
+        callback_data.token,
+        callback_data.cursor,
+        next_cursor,
+    )
+    if not moved:
+        await session.rollback()
+        await callback.answer("Карточка уже обновилась.")
+        return
+
+    await crud.cache_movie(session, movie)
+    if callback_data.action == "p":
+        status = "planned"
+        rating = None
+        answer_text = "Добавлено в планы"
+    elif callback_data.action == "d":
+        status = "disliked"
+        rating = None
+        answer_text = "Больше не будем рекомендовать"
+    else:
+        status = "watched"
+        rating = callback_data.value
+        answer_text = f"Оценка {rating}/10 сохранена"
+
+    await crud.set_status(
+        session,
+        callback.from_user.id,
+        tmdb_id,
+        status=status,
+        rating=rating,
+    )
+    await session.commit()
+    await callback.answer(answer_text)
+    await _edit_carousel_position(
+        callback.message,
+        callback.from_user.id,
+        recommendation_session.session_token,
+        pool,
+        next_cursor,
+    )
+
+
+async def _edit_carousel_position(
+    message: Message,
+    user_id: int,
+    token: str,
+    pool: list[dict[str, Any]],
+    cursor: int,
+) -> None:
+    if cursor >= len(pool):
+        await edit_movie_card(
+            message,
+            None,
+            caption="Подборка закончилась.",
+            reply_markup=recommendation_end_keyboard(token, cursor),
         )
         return
 
-    await status_message.edit_text("Нашёл несколько вариантов:")
-    for movie in recommendations:
-        await send_recommendation(message, movie)
+    movie = pool[cursor]
+    await edit_movie_card(
+        message,
+        movie,
+        reply_markup=recommendation_keyboard(token, cursor, len(pool)),
+    )
+    await _record_actual_show(user_id, int(movie["tmdb_id"]))
 
+
+async def _record_actual_show(user_id: int, tmdb_id: int) -> None:
     async with async_session() as session:
-        await add_shown_recommendations(
-            session,
-            user_id,
-            [int(movie["tmdb_id"]) for movie in recommendations],
-        )
+        await crud.mark_recommendation_shown(session, user_id, tmdb_id)
         await session.commit()
 
-    await message.answer("Хочешь ещё варианты?", reply_markup=more_recommendations_keyboard())
+
+def _callback_is_current(
+    recommendation_session: RecommendationSession | None,
+    callback_data: RecommendationCallback,
+) -> bool:
+    return (
+        recommendation_session is not None
+        and recommendation_session.session_token == callback_data.token
+        and recommendation_session.cursor == callback_data.cursor
+    )
 
 
-async def send_recommendation(message: Message, movie: dict[str, Any]) -> None:
-    caption = build_caption(movie, expanded=False)
-    keyboard = recommendation_keyboard(int(movie["tmdb_id"]), expanded=False)
-
-    if movie.get("poster_url"):
-        await message.answer_photo(
-            photo=movie["poster_url"],
-            caption=caption,
-            reply_markup=keyboard,
-        )
-    else:
-        await message.answer(caption, reply_markup=keyboard)
+def _current_movie_is_excluded(
+    pool: list[dict[str, Any]],
+    cursor: int,
+    excluded_ids: set[int],
+) -> bool:
+    return (
+        cursor < len(pool)
+        and int(pool[cursor]["tmdb_id"]) in excluded_ids
+    )
 
 
-async def update_recommendation_caption(callback: CallbackQuery, expanded: bool) -> None:
-    if callback.message is None or callback.data is None:
-        await callback.answer()
-        return
+def _navigation_target(
+    pool: list[dict[str, Any]],
+    excluded_ids: set[int],
+    cursor: int,
+    action: str,
+) -> int:
+    if action == "b":
+        target = _previous_available_cursor(pool, excluded_ids, cursor - 1)
+        return cursor if target is None else target
+    return _next_available_cursor(pool, excluded_ids, cursor + 1)
 
-    tmdb_id = _extract_tmdb_id(callback.data)
-    try:
-        movie = await TmdbClient().get_movie_details(tmdb_id)
-    except TmdbUnavailableError:
-        await callback.answer("TMDB сейчас недоступен")
-        return
-    if not movie:
-        await callback.answer("Не удалось обновить описание")
-        return
 
-    caption = build_caption(movie, expanded=expanded)
-    keyboard = recommendation_keyboard(tmdb_id, expanded=expanded)
+def _next_available_cursor(
+    pool: list[dict[str, Any]],
+    excluded_ids: set[int],
+    start: int,
+) -> int:
+    for cursor in range(max(0, start), len(pool)):
+        if int(pool[cursor]["tmdb_id"]) not in excluded_ids:
+            return cursor
+    return len(pool)
 
-    # Карточка обычно отправляется как photo с caption, но для фильмов без постера это text-message.
-    if callback.message.caption is not None:
-        await callback.message.edit_caption(caption=caption, reply_markup=keyboard)
-    else:
-        await callback.message.edit_text(text=caption, reply_markup=keyboard)
-    await callback.answer()
+
+def _previous_available_cursor(
+    pool: list[dict[str, Any]],
+    excluded_ids: set[int],
+    start: int,
+) -> int | None:
+    for cursor in range(min(start, len(pool) - 1), -1, -1):
+        if int(pool[cursor]["tmdb_id"]) not in excluded_ids:
+            return cursor
+    return None
 
 
 def year_filter_keyboard() -> InlineKeyboardMarkup:
@@ -397,52 +592,14 @@ def year_filter_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def more_recommendations_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Показать ещё", callback_data="more_recs")],
-        ],
-    )
-
-
-def recommendation_keyboard(tmdb_id: int, expanded: bool) -> InlineKeyboardMarkup:
-    toggle_text = "Свернуть" if expanded else "Показать полностью"
-    toggle_prefix = "col" if expanded else "exp"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Уже смотрел", callback_data=f"w:{tmdb_id}"),
-                InlineKeyboardButton(text="В планы", callback_data=f"p:{tmdb_id}"),
-                InlineKeyboardButton(text="Не хочу смотреть", callback_data=f"d:{tmdb_id}"),
-            ],
-            [InlineKeyboardButton(text=toggle_text, callback_data=f"{toggle_prefix}:{tmdb_id}")],
-        ],
-    )
-
-
-def build_caption(movie: dict[str, Any], expanded: bool) -> str:
-    title = movie.get("title", "Без названия")
-    year = movie.get("year") or "год неизвестен"
-    genres = _format_genres(movie)
-    header = f"{title} ({year})\nЖанры: {genres}\n\n"
-    overview = movie.get("overview") or "Описание пока не найдено."
-
-    if expanded:
-        overview = _fit_overview_to_caption(header, overview)
-    else:
-        overview = _shorten(overview, SHORT_OVERVIEW_LIMIT)
-        overview = _fit_overview_to_caption(header, overview)
-
-    return header + overview
-
-
 def parse_year_filter(text: str) -> tuple[int | None, int | None] | None:
     normalized = text.strip().lower().replace("—", "-").replace("–", "-")
     range_match = re.fullmatch(r"(\d{4})\s*-\s*(\d{4})", normalized)
     if range_match:
-        year_from = int(range_match.group(1))
-        year_to = int(range_match.group(2))
-        return validate_year_range(year_from, year_to)
+        return validate_year_range(
+            int(range_match.group(1)),
+            int(range_match.group(2)),
+        )
 
     after_match = re.fullmatch(r"(?:после|от|с)\s+(\d{4})", normalized)
     if after_match:
@@ -456,7 +613,6 @@ def parse_year_filter(text: str) -> tuple[int | None, int | None] | None:
     if exact_match:
         year = int(exact_match.group(0))
         return validate_year_range(year, year)
-
     return None
 
 
@@ -480,30 +636,16 @@ def format_year_filter(year_from: int | None, year_to: int | None) -> str:
     return f"{year_from}-{year_to}"
 
 
-def _format_genres(movie: dict[str, Any]) -> str:
-    genres = movie.get("genres") or []
-    if genres:
-        return ", ".join(str(genre) for genre in genres)
-
-    genre_ids = movie.get("genre_ids") or []
-    genre_names = [GENRE_NAME_BY_ID[genre_id] for genre_id in genre_ids if genre_id in GENRE_NAME_BY_ID]
-    return ", ".join(genre_names) if genre_names else "не указаны"
-
-
-def _fit_overview_to_caption(header: str, overview: str) -> str:
-    available = TELEGRAM_CAPTION_LIMIT - len(header)
-    if available <= 3:
-        return "..."
-    if len(overview) <= available:
-        return overview
-    return overview[: available - 3].rstrip() + "..."
-
-
-def _shorten(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3].rstrip() + "..."
-
-
-def _extract_tmdb_id(callback_data: str) -> int:
-    return int(callback_data.split(":", maxsplit=1)[1])
+def _empty_recommendations_text(
+    year_from: int | None,
+    year_to: int | None,
+) -> str:
+    if year_from is not None or year_to is not None:
+        return (
+            "По этому диапазону лет ничего не нашлось. Расширь диапазон через "
+            "/recommend_filters или сбрось фильтр командой /reset_year_filter."
+        )
+    return (
+        "Пока не получилось собрать рекомендации. Добавь фильмы через /add, "
+        "обнови профиль через /retake_survey или попробуй позже."
+    )

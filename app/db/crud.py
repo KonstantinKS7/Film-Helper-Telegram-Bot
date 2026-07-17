@@ -4,7 +4,8 @@ import json
 import secrets
 from typing import Any, Literal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -377,10 +378,31 @@ async def add_shown_recommendations(
 ) -> None:
     if not tmdb_ids:
         return
-    session.add_all(
-        ShownRecommendation(user_id=user_id, tmdb_id=tmdb_id)
-        for tmdb_id in tmdb_ids
+    now = datetime.now(timezone.utc)
+    statement = sqlite_insert(ShownRecommendation).values(
+        [
+            {
+                "user_id": user_id,
+                "tmdb_id": tmdb_id,
+                "last_shown_at": now,
+            }
+            for tmdb_id in dict.fromkeys(tmdb_ids)
+        ]
     )
+    await session.execute(
+        statement.on_conflict_do_update(
+            index_elements=["user_id", "tmdb_id"],
+            set_={"last_shown_at": now},
+        )
+    )
+
+
+async def mark_recommendation_shown(
+    session: AsyncSession,
+    user_id: int,
+    tmdb_id: int,
+) -> None:
+    await add_shown_recommendations(session, user_id, [tmdb_id])
 
 
 async def get_shown_tmdb_ids(
@@ -390,8 +412,8 @@ async def get_shown_tmdb_ids(
 ) -> set[int]:
     query = select(ShownRecommendation.tmdb_id).where(ShownRecommendation.user_id == user_id)
     if within_days is not None:
-        since = datetime.utcnow() - timedelta(days=within_days)
-        query = query.where(ShownRecommendation.shown_at >= since)
+        since = datetime.now(timezone.utc) - timedelta(days=within_days)
+        query = query.where(ShownRecommendation.last_shown_at >= since)
     result = await session.execute(query)
     return set(result.scalars().all())
 
@@ -502,6 +524,25 @@ async def invalidate_recommendation_session(
             RecommendationSession.user_id == user_id,
         ),
     )
+
+
+async def compare_and_set_recommendation_cursor(
+    session: AsyncSession,
+    user_id: int,
+    session_token: str,
+    expected_cursor: int,
+    new_cursor: int,
+) -> bool:
+    result = await session.execute(
+        update(RecommendationSession)
+        .where(
+            RecommendationSession.user_id == user_id,
+            RecommendationSession.session_token == session_token,
+            RecommendationSession.cursor == expected_cursor,
+        )
+        .values(cursor=new_cursor),
+    )
+    return result.rowcount == 1
 
 
 def _movie_list_item(

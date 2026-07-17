@@ -134,6 +134,32 @@ class RecommendationSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.session.flush()
         self.assertIsNone(await crud.get_recommendation_session(self.session, 1))
 
+    async def test_cursor_update_requires_current_token_and_cursor(self) -> None:
+        current = await crud.create_recommendation_session(
+            self.session,
+            1,
+            [{"tmdb_id": 1}, {"tmdb_id": 2}],
+            {},
+        )
+
+        moved = await crud.compare_and_set_recommendation_cursor(
+            self.session,
+            1,
+            current.session_token,
+            expected_cursor=0,
+            new_cursor=1,
+        )
+        stale_move = await crud.compare_and_set_recommendation_cursor(
+            self.session,
+            1,
+            current.session_token,
+            expected_cursor=0,
+            new_cursor=2,
+        )
+
+        self.assertTrue(moved)
+        self.assertFalse(stale_move)
+
 
 if __name__ == "__main__":
     unittest.main()

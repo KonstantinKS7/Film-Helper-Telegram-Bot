@@ -23,6 +23,50 @@ async def create_db() -> None:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_from INTEGER"))
             if "year_filter_to" not in existing_columns:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_to INTEGER"))
+            await _migrate_shown_recommendations(conn)
+
+
+async def _migrate_shown_recommendations(conn) -> None:
+    result = await conn.execute(text("PRAGMA table_info(shown_recommendations)"))
+    columns = {row[1] for row in result.fetchall()}
+    if not columns:
+        return
+    if "shown_at" in columns and "last_shown_at" not in columns:
+        await conn.execute(
+            text(
+                "ALTER TABLE shown_recommendations "
+                "RENAME COLUMN shown_at TO last_shown_at"
+            )
+        )
+    await conn.execute(
+        text(
+            """
+            DELETE FROM shown_recommendations
+            WHERE id IN (
+                SELECT id
+                FROM (
+                    SELECT
+                        id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY user_id, tmdb_id
+                            ORDER BY last_shown_at DESC, id DESC
+                        ) AS duplicate_rank
+                    FROM shown_recommendations
+                )
+                WHERE duplicate_rank > 1
+            )
+            """
+        )
+    )
+    await conn.execute(
+        text(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                uq_shown_recommendations_user_tmdb
+            ON shown_recommendations (user_id, tmdb_id)
+            """
+        )
+    )
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
