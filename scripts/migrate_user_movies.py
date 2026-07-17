@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -44,7 +45,7 @@ def migrate_database(database_path: str | Path) -> MigrationReport:
     if not path.exists():
         raise FileNotFoundError(f"Database file does not exist: {path}")
 
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         connection.execute("PRAGMA foreign_keys = ON")
         originals = {
             status: table_name

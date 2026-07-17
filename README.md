@@ -48,6 +48,21 @@ python -m app.main
 .\scripts\check.cmd
 ```
 
+Команда проверяет зависимости, компилирует исходники и запускает автотесты.
+Тесты отдельно:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Миграция старых таблиц статусов в `user_movies`:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\migrate_user_movies.py --database-path prod_copy.sqlite3
+```
+
+Миграция идемпотентна и сохраняет старые таблицы с суффиксом `_backup`.
+
 Если хочется использовать `.ps1`, а PowerShell блокирует скрипты, запусти один раз:
 
 ```powershell

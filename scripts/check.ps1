@@ -27,4 +27,6 @@ if (-not (Test-Path $Python)) {
     app\services\recommender.py `
     scripts\migrate_user_movies.py
 
+& $Python -m unittest discover -s tests -v
+
 Write-Host "Проверка завершена успешно."
