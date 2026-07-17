@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -25,15 +25,7 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
-    watched_movies: Mapped[list["WatchedMovie"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
-    )
-    planned_movies: Mapped[list["PlannedMovie"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
-    )
-    disliked_movies: Mapped[list["DislikedMovie"]] = relationship(
+    movies: Mapped[list["UserMovie"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
     )
@@ -56,26 +48,6 @@ class UserGenrePreference(Base):
     user: Mapped[User] = relationship(back_populates="genre_preferences")
 
 
-class WatchedMovie(Base):
-    __tablename__ = "watched_movies"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.user_id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
-    )
-    tmdb_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
-    rating: Mapped[float] = mapped_column(Float, nullable=False)
-    watched_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        nullable=False,
-    )
-
-    user: Mapped[User] = relationship(back_populates="watched_movies")
-
-
 class MovieCache(Base):
     __tablename__ = "movies_cache"
 
@@ -88,43 +60,43 @@ class MovieCache(Base):
     poster_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
 
-class PlannedMovie(Base):
-    __tablename__ = "planned_movies"
+class UserMovie(Base):
+    __tablename__ = "user_movies"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('planned', 'watched', 'disliked')",
+            name="ck_user_movies_status",
+        ),
+        CheckConstraint(
+            "("
+            "status = 'watched' AND rating IS NOT NULL "
+            "AND rating BETWEEN 0 AND 10 AND rating = CAST(rating AS INTEGER)"
+            ") OR (status IN ('planned', 'disliked') AND rating IS NULL)",
+            name="ck_user_movies_rating_for_status",
+        ),
+        Index("ix_user_movies_user_status", "user_id", "status"),
+    )
 
     user_id: Mapped[int] = mapped_column(
         ForeignKey("users.user_id", ondelete="CASCADE"),
         primary_key=True,
     )
-    tmdb_id: Mapped[int] = mapped_column(
-        ForeignKey("movies_cache.tmdb_id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    planned_at: Mapped[datetime] = mapped_column(
+    tmdb_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    added_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
     )
-
-    user: Mapped[User] = relationship(back_populates="planned_movies")
-
-
-class DislikedMovie(Base):
-    __tablename__ = "disliked_movies"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.user_id", ondelete="CASCADE"),
-        index=True,
-        nullable=False,
-    )
-    tmdb_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
-    disliked_at: Mapped[datetime] = mapped_column(
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
 
-    user: Mapped[User] = relationship(back_populates="disliked_movies")
+    user: Mapped[User] = relationship(back_populates="movies")
 
 
 class ShownRecommendation(Base):

@@ -9,12 +9,11 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from app.constants import GENRE_NAME_BY_ID
 from app.db.crud import (
-    add_disliked_movie,
-    add_planned_movie,
     add_shown_recommendations,
     cache_movie,
     get_or_create_user,
     get_user_year_filter,
+    set_status,
     set_user_year_filter,
 )
 from app.db.session import async_session
@@ -178,7 +177,20 @@ async def callback_recommendation_plan(callback: CallbackQuery) -> None:
     async with async_session() as session:
         await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         await cache_movie(session, movie)
-        await add_planned_movie(session, callback.from_user.id, tmdb_id)
+        try:
+            await set_status(
+                session,
+                callback.from_user.id,
+                tmdb_id,
+                status="planned",
+            )
+        except ValueError:
+            await session.rollback()
+            await callback.answer(
+                "Просмотренный фильм нельзя вернуть в планы.",
+                show_alert=True,
+            )
+            return
         await session.commit()
 
     await callback.answer("Добавлено в планы")
@@ -197,7 +209,12 @@ async def callback_recommendation_dislike(callback: CallbackQuery) -> None:
         await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         if movie:
             await cache_movie(session, movie)
-        await add_disliked_movie(session, callback.from_user.id, tmdb_id)
+        await set_status(
+            session,
+            callback.from_user.id,
+            tmdb_id,
+            status="disliked",
+        )
         await session.commit()
 
     await callback.message.edit_reply_markup(reply_markup=None)

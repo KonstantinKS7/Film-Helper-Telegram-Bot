@@ -18,9 +18,7 @@ async def get_recommendations(
     year_from: int | None = None,
     year_to: int | None = None,
 ) -> list[dict[str, Any]]:
-    watched_ids = await crud.get_watched_tmdb_ids(session, user_id)
-    planned_ids = await crud.get_planned_tmdb_ids(session, user_id)
-    disliked_ids = await crud.get_disliked_tmdb_ids(session, user_id)
+    base_excluded_ids = await crud.get_excluded_tmdb_ids(session, user_id)
     shown_ids = await crud.get_shown_tmdb_ids(session, user_id)
     genre_preferences = normalize_genre_preferences(
         await crud.get_user_genre_preferences(session, user_id)
@@ -28,16 +26,13 @@ async def get_recommendations(
     liked_movies = await crud.get_highly_rated_movies(session, user_id, min_rating=7)
     tmdb_client = TmdbClient()
 
-    base_excluded_ids = watched_ids | planned_ids | disliked_ids
     logger.debug(
-        "Recommendations start user_id=%s years=%s-%s preferences=%s watched=%s planned=%s disliked=%s shown=%s",
+        "Recommendations start user_id=%s years=%s-%s preferences=%s excluded=%s shown=%s",
         user_id,
         year_from,
         year_to,
         genre_preferences,
-        sorted(watched_ids),
-        sorted(planned_ids),
-        sorted(disliked_ids),
+        sorted(base_excluded_ids),
         sorted(shown_ids),
     )
 

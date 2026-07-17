@@ -23,6 +23,7 @@ if (-not (Test-Path $Python)) {
     app\handlers\help.py `
     app\handlers\menu.py `
     app\services\tmdb_client.py `
-    app\services\recommender.py
+    app\services\recommender.py `
+    scripts\migrate_user_movies.py
 
 Write-Host "Проверка завершена успешно."

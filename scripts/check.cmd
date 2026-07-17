@@ -12,7 +12,7 @@ if not exist "%PYTHON%" (
 "%PYTHON%" -m pip check
 if errorlevel 1 exit /b %errorlevel%
 
-"%PYTHON%" -m py_compile app\config.py app\constants.py app\main.py app\db\models.py app\db\crud.py app\db\session.py app\keyboards\menu.py app\handlers\onboarding.py app\handlers\add_movie.py app\handlers\my_lists.py app\handlers\recommend.py app\handlers\help.py app\handlers\menu.py app\services\tmdb_client.py app\services\recommender.py
+"%PYTHON%" -m py_compile app\config.py app\constants.py app\main.py app\db\models.py app\db\crud.py app\db\session.py app\keyboards\menu.py app\handlers\onboarding.py app\handlers\add_movie.py app\handlers\my_lists.py app\handlers\recommend.py app\handlers\help.py app\handlers\menu.py app\services\tmdb_client.py app\services\recommender.py scripts\migrate_user_movies.py
 if errorlevel 1 exit /b %errorlevel%
 
 echo Compatibility check completed successfully.

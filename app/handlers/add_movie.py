@@ -7,10 +7,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.db.crud import (
-    add_watched_movie,
     cache_movie,
     get_or_create_user,
     get_watched_tmdb_ids,
+    set_status,
 )
 from app.db.session import async_session
 from app.handlers.my_lists import send_movie_list
@@ -182,7 +182,7 @@ async def handle_rating_callback(callback: CallbackQuery, state: FSMContext) -> 
         await callback.answer()
         return
 
-    rating = float(callback.data.split(":", maxsplit=1)[1])
+    rating = int(callback.data.split(":", maxsplit=1)[1])
     await save_rating(callback.message, callback.from_user.id, callback.from_user.username, state, rating)
     await callback.answer("Оценка сохранена")
 
@@ -194,9 +194,12 @@ async def handle_rating_text(message: Message, state: FSMContext) -> None:
         return
 
     try:
-        rating = float((message.text or "").replace(",", "."))
+        rating = int((message.text or "").strip())
     except ValueError:
-        await message.answer("Введи число от 0 до 10 или выбери кнопку.", reply_markup=rating_keyboard())
+        await message.answer(
+            "Введи целое число от 0 до 10 или выбери кнопку.",
+            reply_markup=rating_keyboard(),
+        )
         return
 
     if rating < 0 or rating > 10:
@@ -211,7 +214,7 @@ async def save_rating(
     user_id: int,
     username: str | None,
     state: FSMContext,
-    rating: float,
+    rating: int,
 ) -> None:
     data = await state.get_data()
     movie = data.get("selected_movie")
@@ -223,7 +226,13 @@ async def save_rating(
     async with async_session() as session:
         await get_or_create_user(session, user_id, username)
         await cache_movie(session, movie)
-        await add_watched_movie(session, user_id, int(movie["tmdb_id"]), rating)
+        await set_status(
+            session,
+            user_id,
+            int(movie["tmdb_id"]),
+            status="watched",
+            rating=rating,
+        )
         await session.commit()
 
     await state.clear()

@@ -1,20 +1,22 @@
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 import json
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
-    DislikedMovie,
     MovieCache,
-    PlannedMovie,
     ShownRecommendation,
     User,
     UserGenrePreference,
-    WatchedMovie,
+    UserMovie,
 )
+
+
+MovieStatus = Literal["planned", "watched", "disliked"]
+VALID_MOVIE_STATUSES: frozenset[str] = frozenset({"planned", "watched", "disliked"})
 
 
 async def get_or_create_user(
@@ -72,52 +74,108 @@ async def get_user_genre_preferences(session: AsyncSession, user_id: int) -> dic
     return {item.genre: item.score for item in preferences}
 
 
-async def add_watched_movie(
+def validate_status_rating(status: str, rating: int | None) -> None:
+    if status not in VALID_MOVIE_STATUSES:
+        raise ValueError(f"Unknown movie status: {status}")
+
+    if status == "watched":
+        if rating is None:
+            raise ValueError("Rating is required for watched movies")
+        if type(rating) is not int or rating < 0 or rating > 10:
+            raise ValueError("Rating must be an integer from 0 to 10")
+        return
+
+    if rating is not None:
+        raise ValueError("Rating is only allowed for watched movies")
+
+
+async def set_status(
     session: AsyncSession,
     user_id: int,
     tmdb_id: int,
-    rating: float,
-) -> WatchedMovie:
-    result = await session.execute(
-        select(WatchedMovie).where(
-            WatchedMovie.user_id == user_id,
-            WatchedMovie.tmdb_id == tmdb_id,
-        ),
+    status: MovieStatus,
+    rating: int | None = None,
+) -> UserMovie:
+    validate_status_rating(status, rating)
+    movie = await session.get(
+        UserMovie,
+        {"user_id": user_id, "tmdb_id": tmdb_id},
     )
-    watched_movie = result.scalar_one_or_none()
-    if watched_movie is None:
-        watched_movie = WatchedMovie(user_id=user_id, tmdb_id=tmdb_id, rating=rating)
-        session.add(watched_movie)
-    else:
-        watched_movie.rating = rating
-    return watched_movie
+    if movie is None:
+        movie = UserMovie(
+            user_id=user_id,
+            tmdb_id=tmdb_id,
+            status=status,
+            rating=rating,
+        )
+        session.add(movie)
+        return movie
+
+    if movie.status == "watched" and status == "planned":
+        raise ValueError("Cannot move a watched movie back to planned")
+
+    movie.status = status
+    movie.rating = rating
+    return movie
 
 
-async def get_watched_movies(session: AsyncSession, user_id: int) -> list[WatchedMovie]:
-    result = await session.execute(
-        select(WatchedMovie)
-        .where(WatchedMovie.user_id == user_id)
-        .order_by(WatchedMovie.watched_at.desc()),
+async def remove_user_movie(
+    session: AsyncSession,
+    user_id: int,
+    tmdb_id: int,
+    expected_status: MovieStatus | None = None,
+) -> None:
+    query = delete(UserMovie).where(
+        UserMovie.user_id == user_id,
+        UserMovie.tmdb_id == tmdb_id,
     )
-    return list(result.scalars().all())
+    if expected_status is not None:
+        query = query.where(UserMovie.status == expected_status)
+    await session.execute(query)
+
+
+async def get_user_movie_ids(
+    session: AsyncSession,
+    user_id: int,
+    status: MovieStatus | None = None,
+) -> set[int]:
+    query = select(UserMovie.tmdb_id).where(UserMovie.user_id == user_id)
+    if status is not None:
+        query = query.where(UserMovie.status == status)
+    result = await session.execute(query)
+    return set(result.scalars().all())
+
+
+async def get_excluded_tmdb_ids(session: AsyncSession, user_id: int) -> set[int]:
+    return await get_user_movie_ids(session, user_id)
 
 
 async def get_watched_tmdb_ids(session: AsyncSession, user_id: int) -> set[int]:
+    return await get_user_movie_ids(session, user_id, status="watched")
+
+
+async def get_watched_movies(session: AsyncSession, user_id: int) -> list[UserMovie]:
     result = await session.execute(
-        select(WatchedMovie.tmdb_id).where(WatchedMovie.user_id == user_id),
+        select(UserMovie)
+        .where(UserMovie.user_id == user_id, UserMovie.status == "watched")
+        .order_by(UserMovie.updated_at.desc()),
     )
-    return set(result.scalars().all())
+    return list(result.scalars().all())
 
 
 async def get_highly_rated_movies(
     session: AsyncSession,
     user_id: int,
-    min_rating: float = 7,
-) -> list[WatchedMovie]:
+    min_rating: int = 7,
+) -> list[UserMovie]:
     result = await session.execute(
-        select(WatchedMovie)
-        .where(WatchedMovie.user_id == user_id, WatchedMovie.rating >= min_rating)
-        .order_by(WatchedMovie.rating.desc(), WatchedMovie.watched_at.desc()),
+        select(UserMovie)
+        .where(
+            UserMovie.user_id == user_id,
+            UserMovie.status == "watched",
+            UserMovie.rating >= min_rating,
+        )
+        .order_by(UserMovie.rating.desc(), UserMovie.updated_at.desc()),
     )
     return list(result.scalars().all())
 
@@ -159,71 +217,6 @@ async def get_cached_movies_by_ids(
     return {movie.tmdb_id: movie for movie in movies}
 
 
-async def add_planned_movie(
-    session: AsyncSession,
-    user_id: int,
-    tmdb_id: int,
-) -> PlannedMovie:
-    planned_movie = await session.get(
-        PlannedMovie,
-        {"user_id": user_id, "tmdb_id": tmdb_id},
-    )
-    if planned_movie is None:
-        planned_movie = PlannedMovie(user_id=user_id, tmdb_id=tmdb_id)
-        session.add(planned_movie)
-    return planned_movie
-
-
-async def remove_planned_movie(session: AsyncSession, user_id: int, tmdb_id: int) -> None:
-    await session.execute(
-        delete(PlannedMovie).where(
-            PlannedMovie.user_id == user_id,
-            PlannedMovie.tmdb_id == tmdb_id,
-        ),
-    )
-
-
-async def get_planned_tmdb_ids(session: AsyncSession, user_id: int) -> set[int]:
-    result = await session.execute(
-        select(PlannedMovie.tmdb_id).where(PlannedMovie.user_id == user_id),
-    )
-    return set(result.scalars().all())
-
-
-async def add_disliked_movie(
-    session: AsyncSession,
-    user_id: int,
-    tmdb_id: int,
-) -> DislikedMovie:
-    result = await session.execute(
-        select(DislikedMovie).where(
-            DislikedMovie.user_id == user_id,
-            DislikedMovie.tmdb_id == tmdb_id,
-        ),
-    )
-    disliked_movie = result.scalar_one_or_none()
-    if disliked_movie is None:
-        disliked_movie = DislikedMovie(user_id=user_id, tmdb_id=tmdb_id)
-        session.add(disliked_movie)
-    return disliked_movie
-
-
-async def remove_disliked_movie(session: AsyncSession, user_id: int, tmdb_id: int) -> None:
-    await session.execute(
-        delete(DislikedMovie).where(
-            DislikedMovie.user_id == user_id,
-            DislikedMovie.tmdb_id == tmdb_id,
-        ),
-    )
-
-
-async def get_disliked_tmdb_ids(session: AsyncSession, user_id: int) -> set[int]:
-    result = await session.execute(
-        select(DislikedMovie.tmdb_id).where(DislikedMovie.user_id == user_id),
-    )
-    return set(result.scalars().all())
-
-
 async def add_shown_recommendations(
     session: AsyncSession,
     user_id: int,
@@ -257,54 +250,36 @@ async def clear_shown_recommendations(session: AsyncSession, user_id: int) -> No
 
 
 async def get_watched_movie_list(session: AsyncSession, user_id: int) -> list[dict[str, Any]]:
-    result = await session.execute(
-        select(WatchedMovie, MovieCache)
-        .outerjoin(MovieCache, MovieCache.tmdb_id == WatchedMovie.tmdb_id)
-        .where(WatchedMovie.user_id == user_id)
-        .order_by(WatchedMovie.watched_at.desc()),
-    )
-    return [
-        _movie_list_item(
-            tmdb_id=watched_movie.tmdb_id,
-            movie_cache=movie_cache,
-            listed_at=watched_movie.watched_at,
-            rating=watched_movie.rating,
-        )
-        for watched_movie, movie_cache in result.all()
-    ]
+    return await _get_movie_list(session, user_id, status="watched")
 
 
 async def get_planned_movies(session: AsyncSession, user_id: int) -> list[dict[str, Any]]:
-    result = await session.execute(
-        select(PlannedMovie, MovieCache)
-        .outerjoin(MovieCache, MovieCache.tmdb_id == PlannedMovie.tmdb_id)
-        .where(PlannedMovie.user_id == user_id)
-        .order_by(PlannedMovie.planned_at.desc()),
-    )
-    return [
-        _movie_list_item(
-            tmdb_id=planned_movie.tmdb_id,
-            movie_cache=movie_cache,
-            listed_at=planned_movie.planned_at,
-        )
-        for planned_movie, movie_cache in result.all()
-    ]
+    return await _get_movie_list(session, user_id, status="planned")
 
 
 async def get_disliked_movies(session: AsyncSession, user_id: int) -> list[dict[str, Any]]:
+    return await _get_movie_list(session, user_id, status="disliked")
+
+
+async def _get_movie_list(
+    session: AsyncSession,
+    user_id: int,
+    status: MovieStatus,
+) -> list[dict[str, Any]]:
     result = await session.execute(
-        select(DislikedMovie, MovieCache)
-        .outerjoin(MovieCache, MovieCache.tmdb_id == DislikedMovie.tmdb_id)
-        .where(DislikedMovie.user_id == user_id)
-        .order_by(DislikedMovie.disliked_at.desc()),
+        select(UserMovie, MovieCache)
+        .outerjoin(MovieCache, MovieCache.tmdb_id == UserMovie.tmdb_id)
+        .where(UserMovie.user_id == user_id, UserMovie.status == status)
+        .order_by(UserMovie.updated_at.desc()),
     )
     return [
         _movie_list_item(
-            tmdb_id=disliked_movie.tmdb_id,
+            tmdb_id=user_movie.tmdb_id,
             movie_cache=movie_cache,
-            listed_at=disliked_movie.disliked_at,
+            listed_at=user_movie.updated_at,
+            rating=user_movie.rating,
         )
-        for disliked_movie, movie_cache in result.all()
+        for user_movie, movie_cache in result.all()
     ]
 
 
@@ -332,7 +307,7 @@ def _movie_list_item(
     tmdb_id: int,
     movie_cache: MovieCache | None,
     listed_at: datetime,
-    rating: float | None = None,
+    rating: int | None = None,
 ) -> dict[str, Any]:
     return {
         "tmdb_id": tmdb_id,

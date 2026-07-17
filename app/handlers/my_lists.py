@@ -11,8 +11,7 @@ from app.db.crud import (
     get_or_create_user,
     get_planned_movies,
     get_watched_movie_list,
-    remove_disliked_movie,
-    remove_planned_movie,
+    remove_user_movie,
 )
 from app.db.session import async_session
 from app.services.tmdb_client import TmdbClient
@@ -151,11 +150,21 @@ async def restore_movie(callback: CallbackQuery, list_type: Literal["planned", "
     tmdb_id = int(callback.data.split(":", maxsplit=1)[1])
     async with async_session() as session:
         if list_type == "planned":
-            await remove_planned_movie(session, callback.from_user.id, tmdb_id)
+            await remove_user_movie(
+                session,
+                callback.from_user.id,
+                tmdb_id,
+                expected_status="planned",
+            )
             movies = await get_planned_movies(session, callback.from_user.id)
             message_text = "Фильм убран из планов."
         else:
-            await remove_disliked_movie(session, callback.from_user.id, tmdb_id)
+            await remove_user_movie(
+                session,
+                callback.from_user.id,
+                tmdb_id,
+                expected_status="disliked",
+            )
             movies = await get_disliked_movies(session, callback.from_user.id)
             message_text = "Фильм возвращён в рекомендации."
         await hydrate_missing_movies(session, movies)
