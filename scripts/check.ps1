@@ -17,6 +17,7 @@ if (-not (Test-Path $Python)) {
     app\db\crud.py `
     app\db\session.py `
     app\keyboards\menu.py `
+    app\keyboards\inline.py `
     app\handlers\onboarding.py `
     app\handlers\add_movie.py `
     app\handlers\my_lists.py `
@@ -25,6 +26,8 @@ if (-not (Test-Path $Python)) {
     app\handlers\menu.py `
     app\services\tmdb_client.py `
     app\services\recommender.py `
+    app\services\recommendation_sessions.py `
+    app\ui\movie_cards.py `
     scripts\migrate_user_movies.py
 
 & $Python -m unittest discover -s tests -v
