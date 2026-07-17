@@ -1,4 +1,5 @@
 from functools import lru_cache
+import json
 import struct
 from typing import Any
 import zlib
@@ -16,10 +17,19 @@ TELEGRAM_CAPTION_LIMIT = 1024
 CAPTION_SAFETY_MARGIN = 8
 
 
-def build_movie_caption(movie: dict[str, Any]) -> str:
+def build_movie_caption(
+    movie: dict[str, Any],
+    *,
+    footer: str = "",
+) -> str:
     title = str(movie.get("title") or "Без названия")
     year = movie.get("year") or "год неизвестен"
-    rating = float(movie.get("rating") or movie.get("vote_average") or 0)
+    rating = float(
+        movie.get("tmdb_rating")
+        or movie.get("vote_average")
+        or movie.get("rating")
+        or 0
+    )
     rating_text = f"{rating:.1f}/10" if rating > 0 else "нет оценки"
     genres = _parse_genres(movie.get("genres"))
     if not genres:
@@ -30,10 +40,16 @@ def build_movie_caption(movie: dict[str, Any]) -> str:
         f"Жанры: {', '.join(genres)}\n\n"
     )
     overview = str(movie.get("overview") or "Описание пока не найдено.")
+    footer_text = f"\n\n{footer}" if footer else ""
     return header + _fit_text(
         overview,
-        TELEGRAM_CAPTION_LIMIT - CAPTION_SAFETY_MARGIN - len(header),
-    )
+        (
+            TELEGRAM_CAPTION_LIMIT
+            - CAPTION_SAFETY_MARGIN
+            - len(header)
+            - len(footer_text)
+        ),
+    ) + footer_text
 
 
 async def send_movie_card(
@@ -134,6 +150,13 @@ def _parse_genres(raw_genres: Any) -> list[str]:
         return [str(genre) for genre in raw_genres if genre]
     if isinstance(raw_genres, tuple):
         return [str(genre) for genre in raw_genres if genre]
+    if isinstance(raw_genres, str):
+        try:
+            parsed = json.loads(raw_genres)
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if isinstance(parsed, list):
+            return [str(genre) for genre in parsed if genre]
     return []
 
 

@@ -253,6 +253,11 @@ async def get_highly_rated_movies(
 
 async def cache_movie(session: AsyncSession, movie_data: dict) -> MovieCache:
     cached_movie = await session.get(MovieCache, int(movie_data["tmdb_id"]))
+    tmdb_rating = movie_data.get("tmdb_rating")
+    if tmdb_rating is None:
+        tmdb_rating = movie_data.get("vote_average")
+    if tmdb_rating is None and "source" in movie_data:
+        tmdb_rating = movie_data.get("rating")
     fields = {
         "title": movie_data.get("title") or "Без названия",
         "year": movie_data.get("year"),
@@ -260,6 +265,11 @@ async def cache_movie(session: AsyncSession, movie_data: dict) -> MovieCache:
         "keywords": json.dumps(movie_data.get("keywords", []), ensure_ascii=False),
         "overview": movie_data.get("overview") or "",
         "poster_url": movie_data.get("poster_url"),
+        "tmdb_rating": (
+            float(tmdb_rating)
+            if tmdb_rating is not None
+            else None
+        ),
     }
 
     if cached_movie is None:
@@ -424,6 +434,19 @@ async def clear_shown_recommendations(session: AsyncSession, user_id: int) -> No
     )
 
 
+async def clear_shown_recommendation(
+    session: AsyncSession,
+    user_id: int,
+    tmdb_id: int,
+) -> None:
+    await session.execute(
+        delete(ShownRecommendation).where(
+            ShownRecommendation.user_id == user_id,
+            ShownRecommendation.tmdb_id == tmdb_id,
+        ),
+    )
+
+
 async def get_watched_movie_list(session: AsyncSession, user_id: int) -> list[dict[str, Any]]:
     return await _get_movie_list(session, user_id, status="watched")
 
@@ -452,7 +475,7 @@ async def _get_movie_list(
             tmdb_id=user_movie.tmdb_id,
             movie_cache=movie_cache,
             listed_at=user_movie.updated_at,
-            rating=user_movie.rating,
+            user_rating=user_movie.rating,
         )
         for user_movie, movie_cache in result.all()
     ]
@@ -549,7 +572,7 @@ def _movie_list_item(
     tmdb_id: int,
     movie_cache: MovieCache | None,
     listed_at: datetime,
-    rating: int | None = None,
+    user_rating: int | None = None,
 ) -> dict[str, Any]:
     return {
         "tmdb_id": tmdb_id,
@@ -558,7 +581,8 @@ def _movie_list_item(
         "poster_url": movie_cache.poster_url if movie_cache else None,
         "overview": movie_cache.overview if movie_cache else "",
         "genres": movie_cache.genres if movie_cache else "[]",
-        "rating": rating,
+        "tmdb_rating": movie_cache.tmdb_rating if movie_cache else None,
+        "user_rating": user_rating,
         "listed_at": listed_at,
     }
 

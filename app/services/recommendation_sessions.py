@@ -118,6 +118,9 @@ def movie_to_session_card(movie: dict[str, Any]) -> dict[str, Any]:
         "genres": genres,
         "genre_ids": genre_ids,
         "rating": float(movie.get("vote_average") or movie.get("rating") or 0),
+        "tmdb_rating": float(
+            movie.get("vote_average") or movie.get("rating") or 0
+        ),
         "poster_url": movie.get("poster_url"),
         "overview": movie.get("overview") or "",
     }

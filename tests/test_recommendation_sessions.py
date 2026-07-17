@@ -74,6 +74,7 @@ class RecommendationSessionTests(unittest.IsolatedAsyncioTestCase):
                     "genres": ["комедия"],
                     "genre_ids": [35],
                     "rating": 8.4,
+                    "tmdb_rating": 8.4,
                     "poster_url": "https://image/42.jpg",
                     "overview": "Описание",
                 }

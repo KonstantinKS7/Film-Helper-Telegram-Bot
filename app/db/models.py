@@ -100,6 +100,7 @@ class MovieCache(Base):
     keywords: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     overview: Mapped[str] = mapped_column(Text, nullable=False, default="")
     poster_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    tmdb_rating: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class MovieMetadata(Base):

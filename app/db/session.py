@@ -23,6 +23,14 @@ async def create_db() -> None:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_from INTEGER"))
             if "year_filter_to" not in existing_columns:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN year_filter_to INTEGER"))
+            movie_cache_result = await conn.execute(text("PRAGMA table_info(movies_cache)"))
+            movie_cache_columns = {
+                row[1] for row in movie_cache_result.fetchall()
+            }
+            if "tmdb_rating" not in movie_cache_columns:
+                await conn.execute(
+                    text("ALTER TABLE movies_cache ADD COLUMN tmdb_rating FLOAT")
+                )
             await _migrate_shown_recommendations(conn)
 
 

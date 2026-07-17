@@ -11,6 +11,21 @@ class RecommendationCallback(CallbackData, prefix="rc"):
     value: int
 
 
+class MovieListCallback(CallbackData, prefix="ml"):
+    kind: str
+    action: str
+    page: int
+    movie: int
+    value: int
+
+
+LIST_KIND_CODES = {
+    "watched": "w",
+    "planned": "p",
+    "disliked": "d",
+}
+
+
 def recommendation_keyboard(
     token: str,
     cursor: int,
@@ -72,6 +87,139 @@ def recommendation_end_keyboard(
     )
 
 
+def movie_list_keyboard(
+    list_type: str,
+    page: int,
+    page_count: int,
+    numbered_movies: list[tuple[int, int]],
+) -> InlineKeyboardMarkup:
+    kind = LIST_KIND_CODES[list_type]
+    number_buttons = [
+        _movie_list_button(
+            str(number),
+            kind,
+            "o",
+            page,
+            tmdb_id,
+        )
+        for number, tmdb_id in numbered_movies
+    ]
+    rows = [
+        number_buttons[index : index + 4]
+        for index in range(0, len(number_buttons), 4)
+    ]
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        navigation.append(
+            _movie_list_button("◀ стр.", kind, "g", page - 1, 0)
+        )
+    if page + 1 < page_count:
+        navigation.append(
+            _movie_list_button("стр. ▶", kind, "g", page + 1, 0)
+        )
+    if navigation:
+        rows.append(navigation)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def movie_list_card_keyboard(
+    list_type: str,
+    page: int,
+    tmdb_id: int,
+) -> InlineKeyboardMarkup:
+    kind = LIST_KIND_CODES[list_type]
+    if list_type == "planned":
+        action_rows = [
+            [
+                _movie_list_button(
+                    "✅ Посмотрел",
+                    kind,
+                    "m",
+                    page,
+                    tmdb_id,
+                ),
+                _movie_list_button(
+                    "🗑 Убрать",
+                    kind,
+                    "x",
+                    page,
+                    tmdb_id,
+                ),
+            ]
+        ]
+    elif list_type == "watched":
+        action_rows = [
+            [
+                _movie_list_button(
+                    "✏️ Изменить оценку",
+                    kind,
+                    "e",
+                    page,
+                    tmdb_id,
+                )
+            ],
+            [
+                _movie_list_button(
+                    "🗑 Удалить",
+                    kind,
+                    "x",
+                    page,
+                    tmdb_id,
+                )
+            ],
+        ]
+    else:
+        action_rows = [
+            [
+                _movie_list_button(
+                    "↩️ Вернуть в рекомендации",
+                    kind,
+                    "u",
+                    page,
+                    tmdb_id,
+                )
+            ]
+        ]
+    action_rows.append(
+        [_movie_list_button("◀ К списку", kind, "b", page, tmdb_id)]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=action_rows)
+
+
+def movie_list_rating_keyboard(
+    list_type: str,
+    page: int,
+    tmdb_id: int,
+) -> InlineKeyboardMarkup:
+    kind = LIST_KIND_CODES[list_type]
+    buttons = [
+        _movie_list_button(
+            str(score),
+            kind,
+            "v",
+            page,
+            tmdb_id,
+            value=score,
+        )
+        for score in range(MOVIE_RATING_MIN, MOVIE_RATING_MAX + 1)
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            buttons[:6],
+            buttons[6:],
+            [
+                _movie_list_button(
+                    "◀ К карточке",
+                    kind,
+                    "o",
+                    page,
+                    tmdb_id,
+                )
+            ],
+        ],
+    )
+
+
 def _recommendation_button(
     text: str,
     action: str,
@@ -86,6 +234,27 @@ def _recommendation_button(
             action=action,
             token=token,
             cursor=cursor,
+            value=value,
+        ).pack(),
+    )
+
+
+def _movie_list_button(
+    text: str,
+    kind: str,
+    action: str,
+    page: int,
+    movie: int,
+    *,
+    value: int = -1,
+) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text=text,
+        callback_data=MovieListCallback(
+            kind=kind,
+            action=action,
+            page=page,
+            movie=movie,
             value=value,
         ).pack(),
     )
