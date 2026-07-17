@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 import json
+import secrets
 from typing import Any, Literal
 
 from sqlalchemy import delete, select
@@ -10,6 +11,7 @@ from app.db.models import (
     ExcludedGenre,
     MovieCache,
     MovieMetadata,
+    RecommendationSession,
     ShownRecommendation,
     User,
     UserGenrePreference,
@@ -63,6 +65,7 @@ async def replace_genre_preferences(
         UserGenrePreference(user_id=user_id, genre=genre, score=score)
         for genre, score in preferences
     )
+    await invalidate_recommendation_session(session, user_id)
 
 
 async def get_genre_preferences(
@@ -94,6 +97,7 @@ async def replace_excluded_genres(
         ExcludedGenre(user_id=user_id, genre_id=genre_id)
         for genre_id in set(genre_ids)
     )
+    await invalidate_recommendation_session(session, user_id)
 
 
 async def get_excluded_genre_ids(
@@ -118,6 +122,7 @@ async def set_genre_excluded(
         session.add(ExcludedGenre(**key))
     elif not excluded and existing is not None:
         await session.delete(existing)
+    await invalidate_recommendation_session(session, user_id)
 
 
 def validate_status_rating(status: str, rating: int | None) -> None:
@@ -442,6 +447,7 @@ async def set_user_year_filter(
         return
     user.year_filter_from = year_from
     user.year_filter_to = year_to
+    await invalidate_recommendation_session(session, user_id)
 
 
 async def get_user_year_filter(session: AsyncSession, user_id: int) -> tuple[int | None, int | None]:
@@ -449,6 +455,53 @@ async def get_user_year_filter(session: AsyncSession, user_id: int) -> tuple[int
     if user is None:
         return None, None
     return user.year_filter_from, user.year_filter_to
+
+
+async def create_recommendation_session(
+    session: AsyncSession,
+    user_id: int,
+    pool: list[dict[str, Any]],
+    filters_snapshot: dict[str, Any],
+) -> RecommendationSession:
+    recommendation_session = await session.get(RecommendationSession, user_id)
+    fields = {
+        "session_token": secrets.token_urlsafe(6),
+        "pool": json.dumps(pool, ensure_ascii=False, separators=(",", ":")),
+        "cursor": 0,
+        "filters_snapshot": json.dumps(
+            filters_snapshot,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        "created_at": datetime.now(timezone.utc),
+    }
+    if recommendation_session is None:
+        recommendation_session = RecommendationSession(user_id=user_id, **fields)
+        session.add(recommendation_session)
+    else:
+        for field_name, value in fields.items():
+            setattr(recommendation_session, field_name, value)
+    await session.flush()
+    return recommendation_session
+
+
+async def get_recommendation_session(
+    session: AsyncSession,
+    user_id: int,
+) -> RecommendationSession | None:
+    return await session.get(RecommendationSession, user_id)
+
+
+async def invalidate_recommendation_session(
+    session: AsyncSession,
+    user_id: int,
+) -> None:
+    await session.execute(
+        delete(RecommendationSession).where(
+            RecommendationSession.user_id == user_id,
+        ),
+    )
 
 
 def _movie_list_item(
