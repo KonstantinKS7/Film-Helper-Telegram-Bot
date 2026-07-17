@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 import logging
 from typing import Any
@@ -9,6 +10,7 @@ from app.constants import GENRE_ID_BY_NAME
 from app.recommender_settings import (
     DISCOVER_MIN_RATING,
     DISCOVER_MIN_VOTE_COUNT,
+    METADATA_TOP_CAST_LIMIT,
     TMDB_REQUEST_TIMEOUT_SECONDS,
     TMDB_SEARCH_RESULT_LIMIT,
 )
@@ -127,6 +129,37 @@ class TmdbClient:
             page=int(payload.get("page") or page),
             total_pages=int(payload.get("total_pages") or page),
         )
+
+    async def get_movie_metadata(self, tmdb_id: int) -> dict[str, list[int]]:
+        credits_payload, keywords_payload = await asyncio.gather(
+            self._get(f"/movie/{tmdb_id}/credits"),
+            self._get(f"/movie/{tmdb_id}/keywords"),
+        )
+        directors = [
+            int(person["id"])
+            for person in credits_payload.get("crew", [])
+            if person.get("id") is not None and person.get("job") == "Director"
+        ]
+        top_cast = [
+            int(person["id"])
+            for person in credits_payload.get("cast", [])[:METADATA_TOP_CAST_LIMIT]
+            if person.get("id") is not None
+        ]
+        keyword_items = (
+            keywords_payload.get("keywords")
+            or keywords_payload.get("results")
+            or []
+        )
+        keywords = [
+            int(keyword["id"])
+            for keyword in keyword_items
+            if keyword.get("id") is not None
+        ]
+        return {
+            "directors": list(dict.fromkeys(directors)),
+            "top_cast": list(dict.fromkeys(top_cast)),
+            "keywords": list(dict.fromkeys(keywords)),
+        }
 
     async def get_similar_movies(self, tmdb_id: int) -> list[dict[str, Any]]:
         payload = await self._get(

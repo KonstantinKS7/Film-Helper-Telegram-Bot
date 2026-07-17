@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any, Literal
 
@@ -7,11 +7,14 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
+    ExcludedGenre,
     MovieCache,
+    MovieMetadata,
     ShownRecommendation,
     User,
     UserGenrePreference,
     UserMovie,
+    UserTasteProfile,
 )
 from app.recommender_settings import (
     LIKED_MOVIE_MIN_RATING,
@@ -79,6 +82,44 @@ async def get_user_genre_preferences(session: AsyncSession, user_id: int) -> dic
     return {item.genre: item.score for item in preferences}
 
 
+async def replace_excluded_genres(
+    session: AsyncSession,
+    user_id: int,
+    genre_ids: Iterable[int],
+) -> None:
+    await session.execute(
+        delete(ExcludedGenre).where(ExcludedGenre.user_id == user_id),
+    )
+    session.add_all(
+        ExcludedGenre(user_id=user_id, genre_id=genre_id)
+        for genre_id in set(genre_ids)
+    )
+
+
+async def get_excluded_genre_ids(
+    session: AsyncSession,
+    user_id: int,
+) -> set[int]:
+    result = await session.execute(
+        select(ExcludedGenre.genre_id).where(ExcludedGenre.user_id == user_id),
+    )
+    return set(result.scalars().all())
+
+
+async def set_genre_excluded(
+    session: AsyncSession,
+    user_id: int,
+    genre_id: int,
+    excluded: bool,
+) -> None:
+    key = {"user_id": user_id, "genre_id": genre_id}
+    existing = await session.get(ExcludedGenre, key)
+    if excluded and existing is None:
+        session.add(ExcludedGenre(**key))
+    elif not excluded and existing is not None:
+        await session.delete(existing)
+
+
 def validate_status_rating(status: str, rating: int | None) -> None:
     if status not in VALID_MOVIE_STATUSES:
         raise ValueError(f"Unknown movie status: {status}")
@@ -113,6 +154,7 @@ async def set_status(
         UserMovie,
         {"user_id": user_id, "tmdb_id": tmdb_id},
     )
+    was_watched = movie is not None and movie.status == "watched"
     if movie is None:
         movie = UserMovie(
             user_id=user_id,
@@ -121,13 +163,14 @@ async def set_status(
             rating=rating,
         )
         session.add(movie)
-        return movie
+    else:
+        if movie.status == "watched" and status == "planned":
+            raise ValueError("Cannot move a watched movie back to planned")
+        movie.status = status
+        movie.rating = rating
 
-    if movie.status == "watched" and status == "planned":
-        raise ValueError("Cannot move a watched movie back to planned")
-
-    movie.status = status
-    movie.rating = rating
+    if was_watched or status == "watched":
+        await mark_user_taste_profile_dirty(session, user_id)
     return movie
 
 
@@ -137,13 +180,18 @@ async def remove_user_movie(
     tmdb_id: int,
     expected_status: MovieStatus | None = None,
 ) -> None:
-    query = delete(UserMovie).where(
-        UserMovie.user_id == user_id,
-        UserMovie.tmdb_id == tmdb_id,
+    movie = await session.get(
+        UserMovie,
+        {"user_id": user_id, "tmdb_id": tmdb_id},
     )
-    if expected_status is not None:
-        query = query.where(UserMovie.status == expected_status)
-    await session.execute(query)
+    if movie is None:
+        return
+    if expected_status is not None and movie.status != expected_status:
+        return
+    was_watched = movie.status == "watched"
+    await session.delete(movie)
+    if was_watched:
+        await mark_user_taste_profile_dirty(session, user_id)
 
 
 async def get_user_movie_ids(
@@ -227,6 +275,89 @@ async def get_cached_movies_by_ids(
     result = await session.execute(select(MovieCache).where(MovieCache.tmdb_id.in_(ids)))
     movies = result.scalars().all()
     return {movie.tmdb_id: movie for movie in movies}
+
+
+async def get_movie_metadata(
+    session: AsyncSession,
+    tmdb_id: int,
+) -> MovieMetadata | None:
+    return await session.get(MovieMetadata, tmdb_id)
+
+
+async def cache_movie_metadata(
+    session: AsyncSession,
+    tmdb_id: int,
+    directors: Iterable[int],
+    top_cast: Iterable[int],
+    keywords: Iterable[int],
+) -> MovieMetadata:
+    metadata = await session.get(MovieMetadata, tmdb_id)
+    fields = {
+        "directors": json.dumps(_unique_ints(directors)),
+        "top_cast": json.dumps(_unique_ints(top_cast)),
+        "keywords": json.dumps(_unique_ints(keywords)),
+    }
+    if metadata is None:
+        metadata = MovieMetadata(tmdb_id=tmdb_id, **fields)
+        session.add(metadata)
+    else:
+        for field_name, value in fields.items():
+            setattr(metadata, field_name, value)
+        metadata.fetched_at = datetime.now(timezone.utc)
+    return metadata
+
+
+async def get_user_taste_profile(
+    session: AsyncSession,
+    user_id: int,
+) -> UserTasteProfile | None:
+    return await session.get(UserTasteProfile, user_id)
+
+
+async def save_user_taste_profile(
+    session: AsyncSession,
+    user_id: int,
+    directors: dict[str, float],
+    actors: dict[str, float],
+    keywords: dict[str, float],
+    mean_rating: float,
+) -> UserTasteProfile:
+    profile = await session.get(UserTasteProfile, user_id)
+    fields = {
+        "directors": json.dumps(directors, sort_keys=True),
+        "actors": json.dumps(actors, sort_keys=True),
+        "keywords": json.dumps(keywords, sort_keys=True),
+        "mean_rating": mean_rating,
+        "is_dirty": False,
+    }
+    if profile is None:
+        profile = UserTasteProfile(user_id=user_id, **fields)
+        session.add(profile)
+    else:
+        for field_name, value in fields.items():
+            setattr(profile, field_name, value)
+        profile.updated_at = datetime.now(timezone.utc)
+    return profile
+
+
+async def mark_user_taste_profile_dirty(
+    session: AsyncSession,
+    user_id: int,
+) -> None:
+    profile = await session.get(UserTasteProfile, user_id)
+    if profile is None:
+        session.add(
+            UserTasteProfile(
+                user_id=user_id,
+                directors="{}",
+                actors="{}",
+                keywords="{}",
+                mean_rating=0,
+                is_dirty=True,
+            )
+        )
+    else:
+        profile.is_dirty = True
 
 
 async def add_shown_recommendations(
@@ -331,3 +462,7 @@ def _movie_list_item(
         "rating": rating,
         "listed_at": listed_at,
     }
+
+
+def _unique_ints(values: Iterable[int]) -> list[int]:
+    return list(dict.fromkeys(int(value) for value in values))

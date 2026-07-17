@@ -15,6 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import resolve_database_path  # noqa: E402
+from app.recommender_settings import (  # noqa: E402
+    MOVIE_RATING_MAX,
+    MOVIE_RATING_MIN,
+)
 LEGACY_TABLES = {
     "watched": ("watched_movies", "watched_at"),
     "disliked": ("disliked_movies", "disliked_at"),
@@ -158,7 +162,11 @@ def _normalize_rating(raw_rating: object) -> int:
         raise ValueError("Watched movie has no rating")
     numeric_rating = float(raw_rating)
     integer_rating = int(numeric_rating)
-    if numeric_rating != integer_rating or integer_rating < 0 or integer_rating > 10:
+    if (
+        numeric_rating != integer_rating
+        or integer_rating < MOVIE_RATING_MIN
+        or integer_rating > MOVIE_RATING_MAX
+    ):
         raise ValueError(
             f"Cannot preserve non-integer or out-of-range watched rating: {raw_rating}"
         )
@@ -199,7 +207,7 @@ def _upsert_records(
 
 def _create_user_movies_table(connection: sqlite3.Connection) -> None:
     connection.execute(
-        """
+        f"""
         CREATE TABLE IF NOT EXISTS user_movies (
             user_id INTEGER NOT NULL,
             tmdb_id INTEGER NOT NULL,
@@ -217,7 +225,7 @@ def _create_user_movies_table(connection: sqlite3.Connection) -> None:
                     (
                         status = 'watched'
                         AND rating IS NOT NULL
-                        AND rating BETWEEN 0 AND 10
+                        AND rating BETWEEN {MOVIE_RATING_MIN} AND {MOVIE_RATING_MAX}
                         AND rating = CAST(rating AS INTEGER)
                     )
                     OR (

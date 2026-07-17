@@ -1,7 +1,22 @@
+from __future__ import annotations
+
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from app.recommender_settings import MOVIE_RATING_MAX, MOVIE_RATING_MIN
 
 
 class Base(DeclarativeBase):
@@ -25,9 +40,18 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    excluded_genres: Mapped[list["ExcludedGenre"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
     movies: Mapped[list["UserMovie"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
+    )
+    taste_profile: Mapped["UserTasteProfile | None"] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        uselist=False,
     )
     shown_recommendations: Mapped[list["ShownRecommendation"]] = relationship(
         back_populates="user",
@@ -48,6 +72,18 @@ class UserGenrePreference(Base):
     user: Mapped[User] = relationship(back_populates="genre_preferences")
 
 
+class ExcludedGenre(Base):
+    __tablename__ = "excluded_genres"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    genre_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+    user: Mapped[User] = relationship(back_populates="excluded_genres")
+
+
 class MovieCache(Base):
     __tablename__ = "movies_cache"
 
@@ -60,6 +96,20 @@ class MovieCache(Base):
     poster_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
 
+class MovieMetadata(Base):
+    __tablename__ = "movie_metadata"
+
+    tmdb_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    directors: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    top_cast: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
 class UserMovie(Base):
     __tablename__ = "user_movies"
     __table_args__ = (
@@ -70,7 +120,8 @@ class UserMovie(Base):
         CheckConstraint(
             "("
             "status = 'watched' AND rating IS NOT NULL "
-            "AND rating BETWEEN 0 AND 10 AND rating = CAST(rating AS INTEGER)"
+            f"AND rating BETWEEN {MOVIE_RATING_MIN} AND {MOVIE_RATING_MAX} "
+            "AND rating = CAST(rating AS INTEGER)"
             ") OR (status IN ('planned', 'disliked') AND rating IS NULL)",
             name="ck_user_movies_rating_for_status",
         ),
@@ -97,6 +148,28 @@ class UserMovie(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="movies")
+
+
+class UserTasteProfile(Base):
+    __tablename__ = "user_taste_profiles"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    directors: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    actors: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    mean_rating: Mapped[float] = mapped_column(Float, nullable=False, default=0)
+    is_dirty: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    user: Mapped[User] = relationship(back_populates="taste_profile")
 
 
 class ShownRecommendation(Base):
