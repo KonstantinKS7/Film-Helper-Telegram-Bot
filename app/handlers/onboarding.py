@@ -2,7 +2,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.constants import GENRE_ID_BY_NAME, GENRE_NAME_BY_ID, ONBOARDING_GENRES
@@ -16,10 +16,14 @@ from app.db.crud import (
     set_genre_excluded,
 )
 from app.db.session import async_session
+from app.keyboards.inline import (
+    ProfileCallback,
+    excluded_genres_keyboard,
+    genre_rating_keyboard,
+    taste_settings_keyboard,
+)
 from app.keyboards.menu import main_reply_keyboard
 from app.recommender_settings import (
-    GENRE_RATING_MAX,
-    GENRE_RATING_MIN,
     GENRE_RATING_NEUTRAL,
 )
 
@@ -31,60 +35,6 @@ GENRES: tuple[str, ...] = ONBOARDING_GENRES
 
 class OnboardingStates(StatesGroup):
     rating_genres = State()
-
-
-def genre_rating_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=str(score),
-                    callback_data=f"genre_score:{score}",
-                )
-                for score in range(GENRE_RATING_MIN, GENRE_RATING_MAX + 1)
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🚫 Не показывать этот жанр вообще",
-                    callback_data="genre_exclude",
-                )
-            ],
-        ],
-    )
-
-
-def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Добавить фильм", callback_data="add_movie")],
-            [InlineKeyboardButton(text="Подобрать рекомендации", callback_data="recommend")],
-            [
-                InlineKeyboardButton(
-                    text="Настроить чёрный список жанров",
-                    callback_data="excluded_genres_settings",
-                )
-            ],
-        ],
-    )
-
-
-def excluded_genres_keyboard(excluded_genre_ids: set[int]) -> InlineKeyboardMarkup:
-    buttons = [
-        InlineKeyboardButton(
-            text=(
-                f"🚫 {genre_name}"
-                if genre_id in excluded_genre_ids
-                else f"➕ {genre_name}"
-            ),
-            callback_data=f"eg_toggle:{genre_id}",
-        )
-        for genre_name, genre_id in GENRE_ID_BY_NAME.items()
-    ]
-    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
-    rows.append(
-        [InlineKeyboardButton(text="Готово", callback_data="eg_done")]
-    )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def ensure_user(session: AsyncSession, message: Message) -> None:
@@ -125,12 +75,11 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 
     if already_onboarded:
         await message.answer(
-            "С возвращением. Быстрое меню закреплено у поля ввода.",
+            "С возвращением в FilmHelper.\n\n"
+            "🎬 «Рекомендации» открывает карусель в одном сообщении.\n"
+            "✅, 📌 и 👎 открывают компактные списки: номер ведёт к карточке, "
+            "а действия возвращают на ту же страницу.",
             reply_markup=main_reply_keyboard(),
-        )
-        await message.answer(
-            "Могу добавить просмотренный фильм или подобрать рекомендации.",
-            reply_markup=main_menu_keyboard(),
         )
         return
 
@@ -152,14 +101,18 @@ async def cmd_retake_survey(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(
     OnboardingStates.rating_genres,
-    F.data.startswith("genre_score:"),
+    ProfileCallback.filter(F.action == "s"),
 )
-async def handle_genre_score(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None or callback.from_user is None or callback.data is None:
+async def handle_genre_score(
+    callback: CallbackQuery,
+    callback_data: ProfileCallback,
+    state: FSMContext,
+) -> None:
+    if callback.message is None or callback.from_user is None:
         await callback.answer()
         return
 
-    score = int(callback.data.split(":", maxsplit=1)[1])
+    score = callback_data.value
     data = await state.get_data()
     current_index = int(data.get("current_genre_index", 0))
     preferences = dict(data.get("preferences", {}))
@@ -177,7 +130,10 @@ async def handle_genre_score(callback: CallbackQuery, state: FSMContext) -> None
     )
 
 
-@router.callback_query(OnboardingStates.rating_genres, F.data == "genre_exclude")
+@router.callback_query(
+    OnboardingStates.rating_genres,
+    ProfileCallback.filter(F.action == "x"),
+)
 async def handle_genre_exclusion(
     callback: CallbackQuery,
     state: FSMContext,
@@ -252,8 +208,8 @@ async def _advance_survey(
     await state.clear()
     await callback.message.edit_text(
         "Готово, жанровый профиль и чёрный список сохранены. "
-        "Теперь можно добавлять просмотренные фильмы и собирать рекомендации.",
-        reply_markup=main_menu_keyboard(),
+        "Теперь выбери «🎬 Рекомендации» или добавь просмотренный фильм "
+        "через «➕ Добавить фильм».",
     )
     await callback.message.answer(
         "Быстрое меню закреплено у поля ввода.",
@@ -289,7 +245,7 @@ async def cmd_excluded_genres(message: Message) -> None:
     )
 
 
-@router.callback_query(F.data == "excluded_genres_settings")
+@router.callback_query(ProfileCallback.filter(F.action == "o"))
 async def callback_excluded_genres_settings(callback: CallbackQuery) -> None:
     if callback.message is None or callback.from_user is None:
         await callback.answer()
@@ -312,13 +268,16 @@ async def callback_excluded_genres_settings(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("eg_toggle:"))
-async def callback_toggle_excluded_genre(callback: CallbackQuery) -> None:
-    if callback.message is None or callback.from_user is None or callback.data is None:
+@router.callback_query(ProfileCallback.filter(F.action == "t"))
+async def callback_toggle_excluded_genre(
+    callback: CallbackQuery,
+    callback_data: ProfileCallback,
+) -> None:
+    if callback.message is None or callback.from_user is None:
         await callback.answer()
         return
 
-    genre_id = int(callback.data.split(":", maxsplit=1)[1])
+    genre_id = callback_data.value
     if genre_id not in GENRE_NAME_BY_ID:
         await callback.answer("Неизвестный жанр")
         return
@@ -352,7 +311,7 @@ async def callback_toggle_excluded_genre(callback: CallbackQuery) -> None:
     await callback.answer("Чёрный список обновлён")
 
 
-@router.callback_query(F.data == "eg_done")
+@router.callback_query(ProfileCallback.filter(F.action == "d"))
 async def callback_excluded_genres_done(callback: CallbackQuery) -> None:
     if callback.message is not None:
         await callback.message.edit_text("Чёрный список жанров сохранён.")
@@ -386,21 +345,11 @@ async def show_my_taste(message: Message) -> None:
         if excluded_names
         else "пуст"
     )
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Настроить чёрный список",
-                    callback_data="excluded_genres_settings",
-                )
-            ]
-        ]
-    )
     await message.answer(
         "Твой жанровый профиль:\n\n"
         + "\n".join(lines)
         + f"\n\nЧёрный список: {blacklist_text}",
-        reply_markup=keyboard,
+        reply_markup=taste_settings_keyboard(),
     )
 
 

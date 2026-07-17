@@ -4,7 +4,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Message
 
 from app.db.crud import (
     cache_movie,
@@ -14,6 +14,12 @@ from app.db.crud import (
 )
 from app.db.session import async_session
 from app.handlers.my_lists import send_movie_list
+from app.keyboards.inline import (
+    AddMovieCallback,
+    add_cancel_keyboard,
+    add_rating_keyboard,
+    add_search_result_keyboard,
+)
 from app.recommender_settings import MOVIE_RATING_MAX, MOVIE_RATING_MIN
 from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
@@ -27,32 +33,12 @@ class AddMovieStates(StatesGroup):
     waiting_for_rating = State()
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="add_cancel")]],
-    )
-
-
-def rating_keyboard() -> InlineKeyboardMarkup:
-    buttons = [
-        InlineKeyboardButton(text=str(score), callback_data=f"add_rate:{score}")
-        for score in range(MOVIE_RATING_MIN, MOVIE_RATING_MAX + 1)
-    ]
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            buttons[:6],
-            buttons[6:],
-            [InlineKeyboardButton(text="Отмена", callback_data="add_cancel")],
-        ],
-    )
-
-
 async def ask_movie_title(message: Message, state: FSMContext) -> None:
     await state.set_state(AddMovieStates.waiting_for_title)
     await state.update_data(search_results=[], selected_movie=None)
     await message.answer(
         "Введи название фильма, который ты посмотрел.",
-        reply_markup=cancel_keyboard(),
+        reply_markup=add_cancel_keyboard(),
     )
 
 
@@ -63,7 +49,7 @@ async def ask_movie_rating(message: Message, state: FSMContext, movie_data: dict
     year = f" ({movie_data['year']})" if movie_data.get("year") else ""
     await message.answer(
         f"Какую оценку поставить фильму «{title}»{year}? Выбери от 0 до 10.",
-        reply_markup=rating_keyboard(),
+        reply_markup=add_rating_keyboard(),
     )
 
 
@@ -77,14 +63,7 @@ async def cmd_my_movies(message: Message) -> None:
     await send_movie_list(message, "watched", page=0)
 
 
-@router.callback_query(F.data == "add_movie")
-async def callback_add_movie(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is not None:
-        await ask_movie_title(callback.message, state)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "add_cancel")
+@router.callback_query(AddMovieCallback.filter(F.action == "c"))
 async def callback_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     if callback.message is not None:
@@ -100,7 +79,10 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
 
     query = (message.text or "").strip()
     if not query:
-        await message.answer("Напиши название фильма текстом.", reply_markup=cancel_keyboard())
+        await message.answer(
+            "Напиши название фильма текстом.",
+            reply_markup=add_cancel_keyboard(),
+        )
         return
 
     await message.answer("Ищу фильм в TMDB...")
@@ -109,13 +91,13 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
     except TmdbUnavailableError:
         await message.answer(
             "TMDB сейчас недоступен. Попробуй повторить поиск позже.",
-            reply_markup=cancel_keyboard(),
+            reply_markup=add_cancel_keyboard(),
         )
         return
     if not results:
         await message.answer(
             "Ничего не нашёл. Попробуй другое название или нажми «Отмена».",
-            reply_markup=cancel_keyboard(),
+            reply_markup=add_cancel_keyboard(),
         )
         return
 
@@ -126,7 +108,7 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
     if not results:
         await message.answer(
             "Похоже, вы уже оценили все найденные варианты по этому запросу.",
-            reply_markup=cancel_keyboard(),
+            reply_markup=add_cancel_keyboard(),
         )
         return
 
@@ -137,17 +119,7 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
         title = movie.get("title", "Без названия")
         year = movie.get("year") or "год неизвестен"
         overview = _shorten(movie.get("overview") or "Описание пока не найдено.", 180)
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="Выбрать",
-                        callback_data=f"add_select:{movie['tmdb_id']}",
-                    ),
-                ],
-                [InlineKeyboardButton(text="Отмена", callback_data="add_cancel")],
-            ],
-        )
+        keyboard = add_search_result_keyboard(int(movie["tmdb_id"]))
         caption = f"{title} ({year})\n\n{overview}"
         if movie.get("poster_url"):
             await message.answer_photo(
@@ -159,13 +131,20 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
             await message.answer(caption, reply_markup=keyboard)
 
 
-@router.callback_query(AddMovieStates.waiting_for_movie_selection, F.data.startswith("add_select:"))
-async def handle_movie_selection(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None or callback.data is None:
+@router.callback_query(
+    AddMovieStates.waiting_for_movie_selection,
+    AddMovieCallback.filter(F.action == "s"),
+)
+async def handle_movie_selection(
+    callback: CallbackQuery,
+    callback_data: AddMovieCallback,
+    state: FSMContext,
+) -> None:
+    if callback.message is None:
         await callback.answer()
         return
 
-    tmdb_id = int(callback.data.split(":", maxsplit=1)[1])
+    tmdb_id = callback_data.value
     try:
         details = await TmdbClient().get_movie_details(tmdb_id)
     except TmdbUnavailableError:
@@ -187,13 +166,20 @@ async def handle_movie_selection(callback: CallbackQuery, state: FSMContext) -> 
     await callback.answer()
 
 
-@router.callback_query(AddMovieStates.waiting_for_rating, F.data.startswith("add_rate:"))
-async def handle_rating_callback(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.message is None or callback.from_user is None or callback.data is None:
+@router.callback_query(
+    AddMovieStates.waiting_for_rating,
+    AddMovieCallback.filter(F.action == "r"),
+)
+async def handle_rating_callback(
+    callback: CallbackQuery,
+    callback_data: AddMovieCallback,
+    state: FSMContext,
+) -> None:
+    if callback.message is None or callback.from_user is None:
         await callback.answer()
         return
 
-    rating = int(callback.data.split(":", maxsplit=1)[1])
+    rating = callback_data.value
     await save_rating(callback.message, callback.from_user.id, callback.from_user.username, state, rating)
     await callback.answer("Оценка сохранена")
 
@@ -209,14 +195,14 @@ async def handle_rating_text(message: Message, state: FSMContext) -> None:
     except ValueError:
         await message.answer(
             "Введи целое число от 0 до 10 или выбери кнопку.",
-            reply_markup=rating_keyboard(),
+            reply_markup=add_rating_keyboard(),
         )
         return
 
     if rating < MOVIE_RATING_MIN or rating > MOVIE_RATING_MAX:
         await message.answer(
             f"Оценка должна быть от {MOVIE_RATING_MIN} до {MOVIE_RATING_MAX}.",
-            reply_markup=rating_keyboard(),
+            reply_markup=add_rating_keyboard(),
         )
         return
 

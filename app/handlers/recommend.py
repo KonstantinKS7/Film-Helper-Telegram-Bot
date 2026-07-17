@@ -5,14 +5,16 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Message
 
 from app.db import crud
 from app.db.models import RecommendationSession
 from app.db.session import async_session
 from app.keyboards.inline import (
     RecommendationCallback,
+    RecommendationFilterCallback,
     recommendation_end_keyboard,
+    recommendation_filter_keyboard,
     recommendation_keyboard,
     recommendation_rating_keyboard,
 )
@@ -47,7 +49,7 @@ async def cmd_recommend(message: Message) -> None:
 async def cmd_recommend_filters(message: Message) -> None:
     await message.answer(
         "Настроим фильтр по годам для рекомендаций.",
-        reply_markup=year_filter_keyboard(),
+        reply_markup=recommendation_filter_keyboard(),
     )
 
 
@@ -67,20 +69,9 @@ async def cmd_reset_year_filter(message: Message) -> None:
     await message.answer("Фильтр по годам сброшен. Текущая подборка очищена.")
 
 
-@router.callback_query(F.data == "recommend")
-async def callback_recommend(callback: CallbackQuery) -> None:
-    if callback.message is None or callback.from_user is None:
-        await callback.answer()
-        return
-    await callback.answer()
-    await start_recommend_flow_for_user(
-        callback.message,
-        callback.from_user.id,
-        callback.from_user.username,
-    )
-
-
-@router.callback_query(F.data == "yf:none")
+@router.callback_query(
+    RecommendationFilterCallback.filter(F.action == "n")
+)
 async def callback_recommend_without_filter(callback: CallbackQuery) -> None:
     if callback.message is None or callback.from_user is None:
         await callback.answer()
@@ -97,7 +88,9 @@ async def callback_recommend_without_filter(callback: CallbackQuery) -> None:
     )
 
 
-@router.callback_query(F.data == "yf:set")
+@router.callback_query(
+    RecommendationFilterCallback.filter(F.action == "s")
+)
 async def callback_set_year_filter(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(RecommendFilterStates.waiting_for_year_range)
     if callback.message is not None:
@@ -306,7 +299,7 @@ async def start_recommend_flow_for_user(
 
     await message.answer(
         "Подобрать рекомендации без фильтра по годам или задать диапазон?",
-        reply_markup=year_filter_keyboard(),
+        reply_markup=recommendation_filter_keyboard(),
     )
 
 
@@ -579,17 +572,6 @@ def _previous_available_cursor(
         if int(pool[cursor]["tmdb_id"]) not in excluded_ids:
             return cursor
     return None
-
-
-def year_filter_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Без фильтра", callback_data="yf:none"),
-                InlineKeyboardButton(text="Задать диапазон лет", callback_data="yf:set"),
-            ],
-        ],
-    )
 
 
 def parse_year_filter(text: str) -> tuple[int | None, int | None] | None:

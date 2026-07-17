@@ -1,7 +1,13 @@
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.recommender_settings import MOVIE_RATING_MAX, MOVIE_RATING_MIN
+from app.constants import GENRE_ID_BY_NAME
+from app.recommender_settings import (
+    GENRE_RATING_MAX,
+    GENRE_RATING_MIN,
+    MOVIE_RATING_MAX,
+    MOVIE_RATING_MIN,
+)
 
 
 class RecommendationCallback(CallbackData, prefix="rc"):
@@ -16,6 +22,20 @@ class MovieListCallback(CallbackData, prefix="ml"):
     action: str
     page: int
     movie: int
+    value: int
+
+
+class RecommendationFilterCallback(CallbackData, prefix="rf"):
+    action: str
+
+
+class ProfileCallback(CallbackData, prefix="pf"):
+    action: str
+    value: int
+
+
+class AddMovieCallback(CallbackData, prefix="am"):
+    action: str
     value: int
 
 
@@ -56,6 +76,23 @@ def recommendation_keyboard(
                 _recommendation_button("🔄 Новая подборка", "r", token, cursor),
             ],
         ],
+    )
+
+
+def recommendation_filter_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Без фильтра",
+                    callback_data=RecommendationFilterCallback(action="n").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Задать диапазон лет",
+                    callback_data=RecommendationFilterCallback(action="s").pack(),
+                ),
+            ]
+        ]
     )
 
 
@@ -217,6 +254,131 @@ def movie_list_rating_keyboard(
                 )
             ],
         ],
+    )
+
+
+def genre_rating_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=str(score),
+                    callback_data=ProfileCallback(
+                        action="s",
+                        value=score,
+                    ).pack(),
+                )
+                for score in range(GENRE_RATING_MIN, GENRE_RATING_MAX + 1)
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚫 Не показывать этот жанр вообще",
+                    callback_data=ProfileCallback(action="x", value=0).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def excluded_genres_keyboard(
+    excluded_genre_ids: set[int],
+) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(
+            text=(
+                f"🚫 {genre_name}"
+                if genre_id in excluded_genre_ids
+                else f"➕ {genre_name}"
+            ),
+            callback_data=ProfileCallback(
+                action="t",
+                value=genre_id,
+            ).pack(),
+        )
+        for genre_name, genre_id in GENRE_ID_BY_NAME.items()
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="Готово",
+                callback_data=ProfileCallback(action="d", value=0).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def taste_settings_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Настроить чёрный список",
+                    callback_data=ProfileCallback(action="o", value=0).pack(),
+                )
+            ]
+        ]
+    )
+
+
+def add_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=AddMovieCallback(action="c", value=0).pack(),
+                )
+            ]
+        ]
+    )
+
+
+def add_rating_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(
+            text=str(score),
+            callback_data=AddMovieCallback(
+                action="r",
+                value=score,
+            ).pack(),
+        )
+        for score in range(MOVIE_RATING_MIN, MOVIE_RATING_MAX + 1)
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            buttons[:6],
+            buttons[6:],
+            [
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=AddMovieCallback(action="c", value=0).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def add_search_result_keyboard(tmdb_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Выбрать",
+                    callback_data=AddMovieCallback(
+                        action="s",
+                        value=tmdb_id,
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=AddMovieCallback(action="c", value=0).pack(),
+                )
+            ],
+        ]
     )
 
 

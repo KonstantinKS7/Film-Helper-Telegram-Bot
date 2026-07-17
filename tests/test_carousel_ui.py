@@ -5,8 +5,14 @@ from app.handlers.recommend import (
     _previous_available_cursor,
 )
 from app.keyboards.inline import (
+    add_rating_keyboard,
+    add_search_result_keyboard,
+    excluded_genres_keyboard,
+    genre_rating_keyboard,
     recommendation_keyboard,
+    recommendation_filter_keyboard,
     recommendation_rating_keyboard,
+    taste_settings_keyboard,
 )
 from app.ui.movie_cards import TELEGRAM_CAPTION_LIMIT, build_movie_caption
 
@@ -27,6 +33,12 @@ class CarouselUiTests(unittest.TestCase):
         keyboards = (
             recommendation_keyboard("abcdefgh", 59, 60),
             recommendation_rating_keyboard("abcdefgh", 59),
+            recommendation_filter_keyboard(),
+            genre_rating_keyboard(),
+            excluded_genres_keyboard({35, 18}),
+            taste_settings_keyboard(),
+            add_rating_keyboard(),
+            add_search_result_keyboard(999999999),
         )
 
         callback_data = [

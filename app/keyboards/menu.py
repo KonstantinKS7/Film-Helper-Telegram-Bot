@@ -3,9 +3,9 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 RECOMMEND_BUTTON = "🎬 Рекомендации"
 ADD_MOVIE_BUTTON = "➕ Добавить фильм"
-MY_MOVIES_BUTTON = "📋 Мои фильмы"
-PLANNED_BUTTON = "🕒 В планах"
-DISLIKED_BUTTON = "🚫 Не хочу смотреть"
+MY_MOVIES_BUTTON = "✅ Просмотренные"
+PLANNED_BUTTON = "📌 В планах"
+DISLIKED_BUTTON = "👎 Не нравится"
 MY_TASTE_BUTTON = "🎭 Мой вкус"
 HELP_BUTTON = "❓ Помощь"
 
