@@ -14,6 +14,7 @@ from app.db.crud import (
 )
 from app.db.session import async_session
 from app.keyboards.menu import main_reply_keyboard
+from app.recommender_settings import GENRE_RATING_MAX, GENRE_RATING_MIN
 
 
 router = Router(name="onboarding")
@@ -30,7 +31,7 @@ def genre_rating_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text=str(score), callback_data=f"genre_score:{score}")
-                for score in range(1, 6)
+                for score in range(GENRE_RATING_MIN, GENRE_RATING_MAX + 1)
             ],
         ],
     )

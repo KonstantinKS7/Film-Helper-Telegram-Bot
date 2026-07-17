@@ -11,6 +11,7 @@ if (-not (Test-Path $Python)) {
 & $Python -m py_compile `
     app\config.py `
     app\constants.py `
+    app\recommender_settings.py `
     app\main.py `
     app\db\models.py `
     app\db\crud.py `

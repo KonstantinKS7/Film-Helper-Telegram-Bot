@@ -14,7 +14,8 @@ from app.db.crud import (
 )
 from app.db.session import async_session
 from app.handlers.my_lists import send_movie_list
-from app.services.tmdb_client import TmdbClient
+from app.recommender_settings import MOVIE_RATING_MAX, MOVIE_RATING_MIN
+from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
 
 router = Router(name="add_movie")
@@ -35,7 +36,7 @@ def cancel_keyboard() -> InlineKeyboardMarkup:
 def rating_keyboard() -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(text=str(score), callback_data=f"add_rate:{score}")
-        for score in range(0, 11)
+        for score in range(MOVIE_RATING_MIN, MOVIE_RATING_MAX + 1)
     ]
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -103,7 +104,14 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
         return
 
     await message.answer("Ищу фильм в TMDB...")
-    results = await TmdbClient().search_movie(query)
+    try:
+        results = await TmdbClient().search_movie(query)
+    except TmdbUnavailableError:
+        await message.answer(
+            "TMDB сейчас недоступен. Попробуй повторить поиск позже.",
+            reply_markup=cancel_keyboard(),
+        )
+        return
     if not results:
         await message.answer(
             "Ничего не нашёл. Попробуй другое название или нажми «Отмена».",
@@ -158,7 +166,10 @@ async def handle_movie_selection(callback: CallbackQuery, state: FSMContext) -> 
         return
 
     tmdb_id = int(callback.data.split(":", maxsplit=1)[1])
-    details = await TmdbClient().get_movie_details(tmdb_id)
+    try:
+        details = await TmdbClient().get_movie_details(tmdb_id)
+    except TmdbUnavailableError:
+        details = {}
     if not details:
         data = await state.get_data()
         details = _find_search_result(data.get("search_results", []), tmdb_id)
@@ -202,8 +213,11 @@ async def handle_rating_text(message: Message, state: FSMContext) -> None:
         )
         return
 
-    if rating < 0 or rating > 10:
-        await message.answer("Оценка должна быть от 0 до 10.", reply_markup=rating_keyboard())
+    if rating < MOVIE_RATING_MIN or rating > MOVIE_RATING_MAX:
+        await message.answer(
+            f"Оценка должна быть от {MOVIE_RATING_MIN} до {MOVIE_RATING_MAX}.",
+            reply_markup=rating_keyboard(),
+        )
         return
 
     await save_rating(message, message.from_user.id, message.from_user.username, state, rating)

@@ -13,6 +13,11 @@ from app.db.models import (
     UserGenrePreference,
     UserMovie,
 )
+from app.recommender_settings import (
+    LIKED_MOVIE_MIN_RATING,
+    MOVIE_RATING_MAX,
+    MOVIE_RATING_MIN,
+)
 
 
 MovieStatus = Literal["planned", "watched", "disliked"]
@@ -81,8 +86,15 @@ def validate_status_rating(status: str, rating: int | None) -> None:
     if status == "watched":
         if rating is None:
             raise ValueError("Rating is required for watched movies")
-        if type(rating) is not int or rating < 0 or rating > 10:
-            raise ValueError("Rating must be an integer from 0 to 10")
+        if (
+            type(rating) is not int
+            or rating < MOVIE_RATING_MIN
+            or rating > MOVIE_RATING_MAX
+        ):
+            raise ValueError(
+                f"Rating must be an integer from {MOVIE_RATING_MIN} "
+                f"to {MOVIE_RATING_MAX}"
+            )
         return
 
     if rating is not None:
@@ -166,7 +178,7 @@ async def get_watched_movies(session: AsyncSession, user_id: int) -> list[UserMo
 async def get_highly_rated_movies(
     session: AsyncSession,
     user_id: int,
-    min_rating: int = 7,
+    min_rating: int = LIKED_MOVIE_MIN_RATING,
 ) -> list[UserMovie]:
     result = await session.execute(
         select(UserMovie)

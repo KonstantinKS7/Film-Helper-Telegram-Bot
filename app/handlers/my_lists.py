@@ -14,7 +14,7 @@ from app.db.crud import (
     remove_user_movie,
 )
 from app.db.session import async_session
-from app.services.tmdb_client import TmdbClient
+from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
 
 router = Router(name="my_lists")
@@ -191,7 +191,10 @@ async def hydrate_missing_movies(session, movies: list[dict[str, Any]]) -> None:
     for movie in movies:
         if not needs_hydration(movie):
             continue
-        details = await tmdb_client.get_movie_details(int(movie["tmdb_id"]))
+        try:
+            details = await tmdb_client.get_movie_details(int(movie["tmdb_id"]))
+        except TmdbUnavailableError:
+            return
         if not details:
             continue
         await cache_movie(session, details)

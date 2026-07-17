@@ -18,16 +18,19 @@ from app.db.crud import (
 )
 from app.db.session import async_session
 from app.handlers.add_movie import ask_movie_rating
+from app.recommender_settings import (
+    MAX_FILTER_YEAR,
+    MIN_FILTER_YEAR,
+    RECOMMENDATION_BATCH_SIZE,
+)
 from app.services.recommender import get_recommendations
-from app.services.tmdb_client import TmdbClient
+from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
 
 router = Router(name="recommend")
 
 TELEGRAM_CAPTION_LIMIT = 1024
 SHORT_OVERVIEW_LIMIT = 180
-MIN_FILTER_YEAR = 1900
-MAX_FILTER_YEAR = 2026
 
 
 class RecommendFilterStates(StatesGroup):
@@ -147,7 +150,12 @@ async def callback_recommendation_watched(callback: CallbackQuery, state: FSMCon
         return
 
     tmdb_id = _extract_tmdb_id(callback.data)
-    movie = await TmdbClient().get_movie_details(tmdb_id)
+    try:
+        movie = await TmdbClient().get_movie_details(tmdb_id)
+    except TmdbUnavailableError:
+        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
+        await callback.answer()
+        return
     if not movie:
         await callback.message.answer("Не удалось получить данные фильма для оценки.")
         await callback.answer()
@@ -168,7 +176,12 @@ async def callback_recommendation_plan(callback: CallbackQuery) -> None:
         return
 
     tmdb_id = _extract_tmdb_id(callback.data)
-    movie = await TmdbClient().get_movie_details(tmdb_id)
+    try:
+        movie = await TmdbClient().get_movie_details(tmdb_id)
+    except TmdbUnavailableError:
+        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
+        await callback.answer()
+        return
     if not movie:
         await callback.message.answer("Не удалось добавить фильм в планы: TMDB не вернул данные.")
         await callback.answer()
@@ -204,7 +217,12 @@ async def callback_recommendation_dislike(callback: CallbackQuery) -> None:
         return
 
     tmdb_id = _extract_tmdb_id(callback.data)
-    movie = await TmdbClient().get_movie_details(tmdb_id)
+    try:
+        movie = await TmdbClient().get_movie_details(tmdb_id)
+    except TmdbUnavailableError:
+        await callback.message.answer("TMDB сейчас недоступен. Попробуй позже.")
+        await callback.answer()
+        return
     async with async_session() as session:
         await get_or_create_user(session, callback.from_user.id, callback.from_user.username)
         if movie:
@@ -281,16 +299,23 @@ async def send_recommendations(
 
     filter_text = format_year_filter(year_from, year_to)
     status_message = await message.answer(f"Подбираю рекомендации ({filter_text})...")
-    async with async_session() as session:
-        await get_or_create_user(session, user_id, username)
-        recommendations = await get_recommendations(
-            session,
-            user_id,
-            top_n=5,
-            year_from=year_from,
-            year_to=year_to,
+    try:
+        async with async_session() as session:
+            await get_or_create_user(session, user_id, username)
+            recommendations = await get_recommendations(
+                session,
+                user_id,
+                top_n=RECOMMENDATION_BATCH_SIZE,
+                year_from=year_from,
+                year_to=year_to,
+            )
+            await session.commit()
+    except TmdbUnavailableError:
+        await status_message.edit_text(
+            "TMDB сейчас недоступен. Это временная ошибка внешнего сервиса — "
+            "попробуй получить рекомендации позже."
         )
-        await session.commit()
+        return
 
     if not recommendations:
         if year_from is not None or year_to is not None:
@@ -341,7 +366,11 @@ async def update_recommendation_caption(callback: CallbackQuery, expanded: bool)
         return
 
     tmdb_id = _extract_tmdb_id(callback.data)
-    movie = await TmdbClient().get_movie_details(tmdb_id)
+    try:
+        movie = await TmdbClient().get_movie_details(tmdb_id)
+    except TmdbUnavailableError:
+        await callback.answer("TMDB сейчас недоступен")
+        return
     if not movie:
         await callback.answer("Не удалось обновить описание")
         return
