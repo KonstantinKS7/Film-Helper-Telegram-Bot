@@ -28,7 +28,7 @@ copy .env.example .env
 
 - `BOT_TOKEN` - токен Telegram-бота
 - `TMDB_API_KEY` - API-ключ TMDB
-- `DATABASE_URL` - строка подключения к БД, по умолчанию SQLite
+- `DATABASE_PATH` - путь к SQLite-файлу; относительный путь разрешается от корня проекта
 
 4. Запустите бота:
 
