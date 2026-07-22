@@ -82,6 +82,62 @@ async def has_genre_preferences(session: AsyncSession, user_id: int) -> bool:
     return result.scalar_one_or_none() is not None
 
 
+async def set_full_survey_completed(
+    session: AsyncSession,
+    user_id: int,
+    completed: bool = True,
+) -> None:
+    user = await session.get(User, user_id)
+    if user is not None:
+        user.full_survey_completed = completed
+
+
+async def should_show_survey_prompt(
+    session: AsyncSession,
+    user_id: int,
+    cooldown_hours: int,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    user = await session.get(User, user_id)
+    if (
+        user is None
+        or user.full_survey_completed
+        or user.survey_prompt_disabled
+    ):
+        return False
+    if user.last_survey_prompt_at is None:
+        return True
+
+    current_time = now or datetime.now(timezone.utc)
+    last_prompt_at = user.last_survey_prompt_at
+    if last_prompt_at.tzinfo is None:
+        last_prompt_at = last_prompt_at.replace(tzinfo=timezone.utc)
+    else:
+        last_prompt_at = last_prompt_at.astimezone(timezone.utc)
+    return current_time - last_prompt_at >= timedelta(hours=cooldown_hours)
+
+
+async def record_survey_prompt(
+    session: AsyncSession,
+    user_id: int,
+    *,
+    prompted_at: datetime | None = None,
+) -> None:
+    user = await session.get(User, user_id)
+    if user is not None:
+        user.last_survey_prompt_at = prompted_at or datetime.now(timezone.utc)
+
+
+async def disable_survey_prompt(
+    session: AsyncSession,
+    user_id: int,
+) -> None:
+    user = await session.get(User, user_id)
+    if user is not None:
+        user.survey_prompt_disabled = True
+
+
 async def replace_genre_preferences(
     session: AsyncSession,
     user_id: int,
@@ -226,6 +282,17 @@ async def remove_user_movie(
     await session.delete(movie)
     if was_watched:
         await mark_user_taste_profile_dirty(session, user_id)
+
+
+async def get_user_movie(
+    session: AsyncSession,
+    user_id: int,
+    tmdb_id: int,
+) -> UserMovie | None:
+    return await session.get(
+        UserMovie,
+        {"user_id": user_id, "tmdb_id": tmdb_id},
+    )
 
 
 async def get_user_movie_ids(

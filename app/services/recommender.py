@@ -69,11 +69,15 @@ async def get_recommendations(
     top_n: int = RECOMMENDATION_BATCH_SIZE,
     year_from: int | None = None,
     year_to: int | None = None,
+    manual_genre_id: int | None = None,
     tmdb_client: TmdbClient | None = None,
 ) -> list[dict[str, Any]]:
     base_excluded_ids = await crud.get_excluded_tmdb_ids(session, user_id)
     shown_ids = await crud.get_shown_tmdb_ids(session, user_id)
     excluded_genre_ids = await crud.get_excluded_genre_ids(session, user_id)
+    effective_excluded_genre_ids = excluded_genre_ids - (
+        {manual_genre_id} if manual_genre_id is not None else set()
+    )
     genre_preferences = normalize_genre_preferences(
         await crud.get_user_genre_preferences(session, user_id)
     )
@@ -88,7 +92,7 @@ async def get_recommendations(
 
     logger.debug(
         "Recommendations start user_id=%s years=%s-%s preferences=%s "
-        "excluded_movies=%s excluded_genres=%s shown=%s liked=%s",
+        "excluded_movies=%s excluded_genres=%s shown=%s liked=%s manual_genre=%s",
         user_id,
         year_from,
         year_to,
@@ -97,6 +101,7 @@ async def get_recommendations(
         sorted(excluded_genre_ids),
         sorted(shown_ids),
         liked_tmdb_ids,
+        manual_genre_id,
     )
 
     candidates = await _build_candidate_pool(
@@ -105,9 +110,10 @@ async def get_recommendations(
         genre_preferences=genre_preferences,
         base_excluded_ids=base_excluded_ids,
         shown_ids=shown_ids,
-        excluded_genre_ids=excluded_genre_ids,
+        excluded_genre_ids=effective_excluded_genre_ids,
         year_from=year_from,
         year_to=year_to,
+        manual_genre_id=manual_genre_id,
     )
 
     if len(candidates) < top_n and shown_ids:
@@ -133,9 +139,10 @@ async def get_recommendations(
                 genre_preferences=genre_preferences,
                 base_excluded_ids=base_excluded_ids,
                 shown_ids=recent_shown_ids,
-                excluded_genre_ids=excluded_genre_ids,
+                excluded_genre_ids=effective_excluded_genre_ids,
                 year_from=year_from,
                 year_to=year_to,
+                manual_genre_id=manual_genre_id,
             )
 
     if not candidates:
@@ -179,8 +186,9 @@ async def _build_candidate_pool(
     excluded_genre_ids: set[int],
     year_from: int | None,
     year_to: int | None,
+    manual_genre_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    if len(liked_tmdb_ids) < SIMILARITY_MIN_LIKED_MOVIES:
+    if manual_genre_id is not None or len(liked_tmdb_ids) < SIMILARITY_MIN_LIKED_MOVIES:
         return await _candidate_pool_by_genres(
             tmdb_client=tmdb_client,
             genre_preferences=genre_preferences,
@@ -189,6 +197,7 @@ async def _build_candidate_pool(
             excluded_genre_ids=excluded_genre_ids,
             year_from=year_from,
             year_to=year_to,
+            manual_genre_id=manual_genre_id,
         )
 
     return await _candidate_pool_by_similar_movies(
@@ -211,11 +220,16 @@ async def _candidate_pool_by_genres(
     excluded_genre_ids: set[int],
     year_from: int | None,
     year_to: int | None,
+    manual_genre_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    primary_genre_ids, expanded_genre_ids = _retrieval_genre_ids(
-        genre_preferences,
-        excluded_genre_ids,
-    )
+    if manual_genre_id is None:
+        primary_genre_ids, expanded_genre_ids = _retrieval_genre_ids(
+            genre_preferences,
+            excluded_genre_ids,
+        )
+    else:
+        primary_genre_ids = [manual_genre_id]
+        expanded_genre_ids = [manual_genre_id]
     candidates = await _collect_discover_with_fallback(
         tmdb_client=tmdb_client,
         primary_genre_ids=primary_genre_ids,
@@ -226,6 +240,7 @@ async def _candidate_pool_by_genres(
         year_from=year_from,
         year_to=year_to,
         target_count=MIN_CANDIDATE_POOL,
+        required_genre_id=manual_genre_id,
     )
     logger.debug("Genre candidate pool: %s", _candidate_debug(candidates))
     return candidates[:MAX_SCORING_CANDIDATES]
@@ -394,6 +409,7 @@ async def _collect_discover_with_fallback(
     year_to: int | None,
     target_count: int,
     preexisting_ids: set[int] | None = None,
+    required_genre_id: int | None = None,
 ) -> list[dict[str, Any]]:
     candidates = await _collect_discover_candidates(
         tmdb_client=tmdb_client,
@@ -405,6 +421,7 @@ async def _collect_discover_with_fallback(
         year_to=year_to,
         target_count=target_count,
         preexisting_ids=preexisting_ids,
+        required_genre_id=required_genre_id,
     )
     if candidates or expanded_genre_ids == primary_genre_ids:
         return candidates
@@ -424,6 +441,7 @@ async def _collect_discover_with_fallback(
         year_to=year_to,
         target_count=target_count,
         preexisting_ids=preexisting_ids,
+        required_genre_id=required_genre_id,
     )
 
 
@@ -437,6 +455,7 @@ async def _collect_discover_candidates(
     year_to: int | None,
     target_count: int,
     preexisting_ids: set[int] | None = None,
+    required_genre_id: int | None = None,
 ) -> list[dict[str, Any]]:
     if not genre_ids or target_count <= 0:
         return []
@@ -468,14 +487,19 @@ async def _collect_discover_candidates(
             candidate_id = int(candidate["tmdb_id"])
             if candidate_id in ignored_ids or candidate_id in candidates_by_id:
                 continue
+            if (
+                required_genre_id is not None
+                and required_genre_id not in (candidate.get("genre_ids") or [])
+            ):
+                continue
             if not _candidate_allowed(
                 candidate,
                 base_excluded_ids=base_excluded_ids,
                 shown_ids=shown_ids,
                 excluded_genre_ids=excluded_genre_ids,
-                year_from=None,
-                year_to=None,
-                apply_year_filter=False,
+                year_from=year_from,
+                year_to=year_to,
+                apply_year_filter=True,
             ):
                 continue
             candidates_by_id[candidate_id] = candidate
@@ -1034,7 +1058,7 @@ def _year_in_range(
     year_to: int | None,
 ) -> bool:
     if year is None:
-        return True
+        return year_from is None and year_to is None
     if year_from is not None and year < year_from:
         return False
     if year_to is not None and year > year_to:

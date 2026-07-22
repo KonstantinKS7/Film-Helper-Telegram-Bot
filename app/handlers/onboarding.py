@@ -5,25 +5,33 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import SURVEY_PROMPT_COOLDOWN_HOURS
 from app.constants import GENRE_ID_BY_NAME, GENRE_NAME_BY_ID, ONBOARDING_GENRES
 from app.db.crud import (
+    disable_survey_prompt,
     get_excluded_genre_ids,
     get_genre_preferences,
     get_or_create_user,
     has_genre_preferences,
+    record_survey_prompt,
     replace_excluded_genres,
     replace_genre_preferences,
     set_genre_excluded,
+    set_full_survey_completed,
+    should_show_survey_prompt,
 )
 from app.db.session import async_session
 from app.keyboards.inline import (
     ProfileCallback,
     excluded_genres_keyboard,
     genre_rating_keyboard,
+    quick_genre_keyboard,
+    survey_prompt_keyboard,
     taste_settings_keyboard,
 )
 from app.keyboards.menu import main_reply_keyboard
 from app.recommender_settings import (
+    GENRE_RATING_MAX,
     GENRE_RATING_NEUTRAL,
 )
 from app.services import activity
@@ -35,6 +43,7 @@ GENRES: tuple[str, ...] = ONBOARDING_GENRES
 
 
 class OnboardingStates(StatesGroup):
+    quick_genres = State()
     rating_genres = State()
 
 
@@ -60,6 +69,16 @@ async def start_survey(message: Message, state: FSMContext) -> None:
         "или полностью исключи его:\n\n"
         f"{GENRES[0].capitalize()}",
         reply_markup=genre_rating_keyboard(),
+    )
+
+
+async def start_quick_onboarding(message: Message, state: FSMContext) -> None:
+    await state.set_state(OnboardingStates.quick_genres)
+    await state.update_data(selected_genre_ids=[])
+    await message.answer(
+        "Привет! Я помогу быстро найти кино под твой вкус.\n\n"
+        "Выбери 2–3 любимых жанра:",
+        reply_markup=quick_genre_keyboard(set()),
     )
 
 
@@ -96,7 +115,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await start_survey(message, state)
+    await start_quick_onboarding(message, state)
 
 
 @router.message(Command("retake_survey"))
@@ -110,6 +129,110 @@ async def cmd_retake_survey(message: Message, state: FSMContext) -> None:
         await session.commit()
 
     await start_survey(message, state)
+
+
+@router.callback_query(
+    OnboardingStates.quick_genres,
+    ProfileCallback.filter(F.action == "q"),
+)
+async def handle_quick_genre_toggle(
+    callback: CallbackQuery,
+    callback_data: ProfileCallback,
+    state: FSMContext,
+) -> None:
+    if callback.message is None:
+        await callback.answer()
+        return
+    if callback_data.value not in GENRE_NAME_BY_ID:
+        await callback.answer("Неизвестный жанр")
+        return
+
+    data = await state.get_data()
+    selected_genre_ids = set(data.get("selected_genre_ids", []))
+    if callback_data.value in selected_genre_ids:
+        selected_genre_ids.remove(callback_data.value)
+    else:
+        selected_genre_ids.add(callback_data.value)
+    await state.update_data(selected_genre_ids=sorted(selected_genre_ids))
+    await callback.message.edit_reply_markup(
+        reply_markup=quick_genre_keyboard(selected_genre_ids)
+    )
+    await callback.answer()
+
+
+@router.callback_query(
+    OnboardingStates.quick_genres,
+    ProfileCallback.filter(F.action == "k"),
+)
+async def handle_quick_genres_done(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    selected_genre_ids = set(data.get("selected_genre_ids", []))
+    if not selected_genre_ids:
+        await callback.answer("Выбери хотя бы один любимый жанр", show_alert=True)
+        return
+
+    preferences = {
+        genre_name: (
+            GENRE_RATING_MAX
+            if genre_id in selected_genre_ids
+            else GENRE_RATING_NEUTRAL
+        )
+        for genre_name, genre_id in GENRE_ID_BY_NAME.items()
+    }
+    async with async_session() as session:
+        await get_or_create_user(
+            session,
+            callback.from_user.id,
+            callback.from_user.username,
+        )
+        await replace_genre_preferences(
+            session,
+            callback.from_user.id,
+            preferences.items(),
+        )
+        await replace_excluded_genres(session, callback.from_user.id, [])
+        await set_full_survey_completed(
+            session,
+            callback.from_user.id,
+            completed=False,
+        )
+        await session.commit()
+        await activity.log_activity(
+            callback.from_user.id,
+            "filters_changed",
+            {
+                "filter": "quick_genre_preferences",
+                "selected_genre_ids": sorted(selected_genre_ids),
+            },
+            session=session,
+        )
+
+    await state.clear()
+    await callback.answer("Собираю первую подборку...")
+    await callback.message.edit_text("Отлично, вкус уловил. Первая подборка уже в пути!")
+    await callback.message.answer(
+        "Быстрое меню закреплено у поля ввода.",
+        reply_markup=main_reply_keyboard(),
+    )
+
+    # Локальный импорт не связывает роутеры циклически при запуске приложения.
+    from app.handlers.recommend import send_recommendation_carousel
+
+    await send_recommendation_carousel(
+        callback.message,
+        year_from=None,
+        year_to=None,
+        user_id=callback.from_user.id,
+        username=callback.from_user.username,
+        show_survey_prompt=False,
+    )
 
 
 @router.callback_query(
@@ -216,6 +339,7 @@ async def _advance_survey(
             callback.from_user.id,
             excluded_genre_ids,
         )
+        await set_full_survey_completed(session, callback.from_user.id)
         await session.commit()
         await activity.log_activity(
             callback.from_user.id,
@@ -242,6 +366,77 @@ async def _advance_survey(
         reply_markup=main_reply_keyboard(),
     )
     await callback.answer("Профиль сохранён")
+
+
+@router.callback_query(ProfileCallback.filter(F.action == "f"))
+async def callback_start_full_survey(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if callback.message is None:
+        await callback.answer()
+        return
+    await callback.answer()
+    await start_survey(callback.message, state)
+
+
+@router.callback_query(ProfileCallback.filter(F.action == "a"))
+async def callback_accept_survey_prompt(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
+    async with async_session() as session:
+        await record_survey_prompt(session, callback.from_user.id)
+        await session.commit()
+    await callback.message.edit_text("Запускаю точную настройку вкусов.")
+    await callback.answer()
+    await start_survey(callback.message, state)
+
+
+@router.callback_query(ProfileCallback.filter(F.action == "l"))
+async def callback_delay_survey_prompt(callback: CallbackQuery) -> None:
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
+    async with async_session() as session:
+        await record_survey_prompt(session, callback.from_user.id)
+        await session.commit()
+    await callback.message.edit_text("Хорошо, напомню не раньше чем через сутки.")
+    await callback.answer()
+
+
+@router.callback_query(ProfileCallback.filter(F.action == "z"))
+async def callback_disable_survey_prompt(callback: CallbackQuery) -> None:
+    if callback.message is None or callback.from_user is None:
+        await callback.answer()
+        return
+    async with async_session() as session:
+        await disable_survey_prompt(session, callback.from_user.id)
+        await session.commit()
+    await callback.message.edit_text("Больше не буду предлагать полную настройку.")
+    await callback.answer()
+
+
+async def maybe_send_survey_prompt(message: Message, user_id: int) -> bool:
+    async with async_session() as session:
+        due = await should_show_survey_prompt(
+            session,
+            user_id,
+            SURVEY_PROMPT_COOLDOWN_HOURS,
+        )
+        if not due:
+            return False
+        await record_survey_prompt(session, user_id)
+        await session.commit()
+
+    await message.answer(
+        "Хочешь рекомендации точнее? Пройди полную настройку вкусов — 2 минуты.",
+        reply_markup=survey_prompt_keyboard(),
+    )
+    return True
 
 
 @router.message(Command("my_taste"))

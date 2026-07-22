@@ -7,6 +7,7 @@ from app.recommender_settings import (
     GENRE_RATING_MIN,
     MOVIE_RATING_MAX,
     MOVIE_RATING_MIN,
+    MIN_FILTER_YEAR,
 )
 
 
@@ -27,6 +28,12 @@ class MovieListCallback(CallbackData, prefix="ml"):
 
 class RecommendationFilterCallback(CallbackData, prefix="rf"):
     action: str
+    genre: int
+
+
+class RecommendationRequestCallback(CallbackData, prefix="rq"):
+    action: str
+    value: int
 
 
 class ProfileCallback(CallbackData, prefix="pf"):
@@ -79,21 +86,164 @@ def recommendation_keyboard(
     )
 
 
-def recommendation_filter_keyboard() -> InlineKeyboardMarkup:
+def recommendation_status_keyboard(
+    token: str,
+    cursor: int,
+    total: int,
+    status_text: str,
+) -> InlineKeyboardMarkup:
+    previous_action = "b" if cursor > 0 else "i"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text="Без фильтра",
-                    callback_data=RecommendationFilterCallback(action="n").pack(),
+                _recommendation_button("◀", previous_action, token, cursor),
+                _recommendation_button(
+                    f"{cursor + 1}/{total}",
+                    "i",
+                    token,
+                    cursor,
                 ),
+                _recommendation_button("▶", "n", token, cursor),
+            ],
+            [_recommendation_button(status_text, "i", token, cursor)],
+            [_recommendation_button("↩️ Отменить", "u", token, cursor)],
+            [
+                _recommendation_button("🔄 Новая подборка", "r", token, cursor),
+            ],
+        ],
+    )
+
+
+def recommendation_request_keyboard(
+    selected_genre_id: int | None,
+    year_filter_text: str,
+) -> InlineKeyboardMarkup:
+    genre_buttons = [
+        InlineKeyboardButton(
+            text=(
+                f"✓ {genre_name.capitalize()}"
+                if genre_id == selected_genre_id
+                else genre_name.capitalize()
+            ),
+            callback_data=RecommendationRequestCallback(
+                action="g",
+                value=genre_id,
+            ).pack(),
+        )
+        for genre_name, genre_id in GENRE_ID_BY_NAME.items()
+    ]
+    rows = [
+        genre_buttons[index : index + 2]
+        for index in range(0, len(genre_buttons), 2)
+    ]
+    any_text = "✨ Любой (по моему вкусу)"
+    if selected_genre_id is None:
+        any_text = f"✓ {any_text}"
+    rows.extend(
+        [
+            [
                 InlineKeyboardButton(
-                    text="Задать диапазон лет",
-                    callback_data=RecommendationFilterCallback(action="s").pack(),
-                ),
-            ]
+                    text=any_text,
+                    callback_data=RecommendationRequestCallback(
+                        action="g",
+                        value=0,
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"📅 Годы: {year_filter_text}",
+                    callback_data=RecommendationRequestCallback(
+                        action="y",
+                        value=selected_genre_id or 0,
+                    ).pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎬 Подобрать",
+                    callback_data=RecommendationRequestCallback(
+                        action="go",
+                        value=selected_genre_id or 0,
+                    ).pack(),
+                )
+            ],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def recommendation_filter_keyboard(
+    year_from: int | None = None,
+    year_to: int | None = None,
+    *,
+    current_year: int | None = None,
+    selected_genre_id: int | None = None,
+) -> InlineKeyboardMarkup:
+    presets = (
+        ("new", "🆕 Новинки"),
+        ("ten", "📆 Последние 10 лет"),
+        ("00s", "🕰 2000-е"),
+        ("old", "📼 Классика"),
+        ("any", "🎞 Любые годы"),
+        ("custom", "✏️ Свой диапазон"),
+    )
+    selected_action = next(
+        (
+            action
+            for action, _ in presets[:-1]
+            if year_preset_range(action, current_year=current_year)
+            == (year_from, year_to)
+        ),
+        None,
+    )
+    if selected_action is None:
+        selected_action = "custom"
+    buttons = [
+        InlineKeyboardButton(
+            text=f"✓ {label}" if action == selected_action else label,
+            callback_data=RecommendationFilterCallback(
+                action=action,
+                genre=selected_genre_id or 0,
+            ).pack(),
+        )
+        for action, label in presets
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            buttons[:2],
+            buttons[2:4],
+            [buttons[4]],
+            [buttons[5]],
+            [
+                InlineKeyboardButton(
+                    text="🎭 К выбору жанра",
+                    callback_data=RecommendationRequestCallback(
+                        action="back",
+                        value=selected_genre_id or 0,
+                    ).pack(),
+                )
+            ],
+        ]
+    )
+
+
+def year_preset_range(
+    action: str,
+    *,
+    current_year: int | None = None,
+) -> tuple[int | None, int | None] | None:
+    if current_year is None:
+        from datetime import datetime, timezone
+
+        current_year = datetime.now(timezone.utc).year
+    return {
+        "new": (current_year - 2, current_year),
+        "ten": (current_year - 9, current_year),
+        "00s": (2000, 2009),
+        "old": (MIN_FILTER_YEAR, 1999),
+        "any": (None, None),
+    }.get(action)
 
 
 def recommendation_rating_keyboard(
@@ -119,6 +269,14 @@ def recommendation_end_keyboard(
 ) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                _recommendation_button(
+                    "◀ К последнему фильму",
+                    "b",
+                    token,
+                    cursor,
+                )
+            ],
             [_recommendation_button("🔄 Новая подборка", "r", token, cursor)],
         ],
     )
@@ -280,6 +438,54 @@ def genre_rating_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def quick_genre_keyboard(selected_genre_ids: set[int]) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton(
+            text=(
+                f"✓ {genre_name.capitalize()}"
+                if genre_id in selected_genre_ids
+                else genre_name.capitalize()
+            ),
+            callback_data=ProfileCallback(action="q", value=genre_id).pack(),
+        )
+        for genre_name, genre_id in GENRE_ID_BY_NAME.items()
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    done_text = "Готово" if selected_genre_ids else "Готово · выбери хотя бы 1"
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=done_text,
+                callback_data=ProfileCallback(action="k", value=0).pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def survey_prompt_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎯 Настроить",
+                    callback_data=ProfileCallback(action="a", value=0).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="Позже",
+                    callback_data=ProfileCallback(action="l", value=0).pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Не предлагать больше",
+                    callback_data=ProfileCallback(action="z", value=0).pack(),
+                )
+            ],
+        ]
+    )
+
+
 def excluded_genres_keyboard(
     excluded_genre_ids: set[int],
 ) -> InlineKeyboardMarkup:
@@ -312,6 +518,12 @@ def excluded_genres_keyboard(
 def taste_settings_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎯 Точная настройка вкусов",
+                    callback_data=ProfileCallback(action="f", value=0).pack(),
+                )
+            ],
             [
                 InlineKeyboardButton(
                     text="Настроить чёрный список",

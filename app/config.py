@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = BASE_DIR / "filmhelper.db"
+SURVEY_PROMPT_COOLDOWN_HOURS = 24
 
 load_dotenv(BASE_DIR / ".env")
 

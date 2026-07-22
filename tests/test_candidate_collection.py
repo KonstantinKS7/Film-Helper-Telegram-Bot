@@ -29,7 +29,7 @@ class FakeDiscoverClient:
         movies = [
             {
                 "tmdb_id": first_tmdb_id + offset,
-                "year": 1990,
+                "year": year_from or 1990,
                 "genre_ids": [18],
                 "vote_average": 7,
                 "vote_count": 1000,
@@ -41,7 +41,7 @@ class FakeDiscoverClient:
             movies.append(
                 {
                     "tmdb_id": 1,
-                    "year": 1990,
+                    "year": year_from or 1990,
                     "genre_ids": [18],
                     "vote_average": 7,
                     "vote_count": 1000,
@@ -114,7 +114,7 @@ class CandidateCollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(2, candidate_ids)
         self.assertNotIn(3, candidate_ids)
         self.assertGreaterEqual(len(candidates), 30)
-        self.assertTrue(all(movie["year"] == 1990 for movie in candidates))
+        self.assertTrue(all(movie["year"] == 2020 for movie in candidates))
 
     async def test_similarity_year_is_filtered_locally(self) -> None:
         candidates = _filter_candidates(

@@ -37,13 +37,43 @@ async def _migrate_user_columns(conn) -> None:
         "year_filter_to": "INTEGER",
         "username": "VARCHAR(255)",
         "first_name": "VARCHAR(255)",
+        "full_survey_completed": "BOOLEAN NOT NULL DEFAULT 0",
+        "survey_prompt_disabled": "BOOLEAN NOT NULL DEFAULT 0",
+        "last_survey_prompt_at": "DATETIME",
     }
+    full_survey_column_added = False
     for column_name, column_type in columns.items():
         if column_name not in existing_columns:
             await conn.execute(
                 text(
                     f"ALTER TABLE users ADD COLUMN "
                     f"{column_name} {column_type}"
+                )
+            )
+            if column_name == "full_survey_completed":
+                full_survey_column_added = True
+
+    if full_survey_column_added:
+        # До появления быстрого онбординга любой сохранённый жанровый профиль
+        # мог быть создан только полным опросом.
+        preferences_table = await conn.execute(
+            text(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'user_genre_preferences'"
+            )
+        )
+        if preferences_table.scalar_one_or_none() is not None:
+            await conn.execute(
+                text(
+                    """
+                    UPDATE users
+                    SET full_survey_completed = 1
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM user_genre_preferences
+                        WHERE user_genre_preferences.user_id = users.user_id
+                    )
+                    """
                 )
             )
 

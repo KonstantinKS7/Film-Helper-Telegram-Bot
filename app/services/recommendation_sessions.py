@@ -21,6 +21,7 @@ async def get_or_build_recommendation_session(
     user_id: int,
     year_from: int | None,
     year_to: int | None,
+    manual_genre_id: int | None = None,
     *,
     force_rebuild: bool = False,
     tmdb_client: TmdbClient | None = None,
@@ -31,6 +32,7 @@ async def get_or_build_recommendation_session(
         user_id,
         year_from=year_from,
         year_to=year_to,
+        manual_genre_id=manual_genre_id,
     )
     if not force_rebuild:
         existing = await get_active_recommendation_session(
@@ -47,6 +49,7 @@ async def get_or_build_recommendation_session(
         top_n=SESSION_POOL_SIZE,
         year_from=year_from,
         year_to=year_to,
+        manual_genre_id=manual_genre_id,
         tmdb_client=tmdb_client,
     )
     pool = [movie_to_session_card(movie) for movie in recommendations]
@@ -88,12 +91,14 @@ async def build_filters_snapshot(
     *,
     year_from: int | None,
     year_to: int | None,
+    manual_genre_id: int | None = None,
 ) -> dict[str, Any]:
     preferences = await crud.get_user_genre_preferences(session, user_id)
     excluded_genre_ids = await crud.get_excluded_genre_ids(session, user_id)
     return {
         "year_from": year_from,
         "year_to": year_to,
+        "manual_genre_id": manual_genre_id,
         "genre_preferences": dict(sorted(preferences.items())),
         "excluded_genre_ids": sorted(excluded_genre_ids),
     }

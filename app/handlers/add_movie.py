@@ -35,22 +35,36 @@ class AddMovieStates(StatesGroup):
 
 
 async def ask_movie_title(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await state.set_state(AddMovieStates.waiting_for_title)
-    await state.update_data(search_results=[], selected_movie=None)
+    await state.update_data(search_results=[])
     await message.answer(
         "Введи название фильма, который ты посмотрел.",
         reply_markup=add_cancel_keyboard(),
     )
 
 
-async def ask_movie_rating(message: Message, state: FSMContext, movie_data: dict[str, Any]) -> None:
+async def ask_movie_rating(
+    message: Message,
+    state: FSMContext,
+    movie_data: dict[str, Any],
+) -> None:
     await state.set_state(AddMovieStates.waiting_for_rating)
-    await state.update_data(selected_movie=movie_data)
+    await state.update_data(
+        selected_movie=movie_data,
+        selected_card_chat_id=message.chat.id,
+        selected_card_message_id=message.message_id,
+        selected_card_has_photo=bool(message.photo),
+    )
     title = movie_data.get("title", "фильм")
     year = f" ({movie_data['year']})" if movie_data.get("year") else ""
-    await message.answer(
+    rating_prompt = await message.answer(
         f"Какую оценку поставить фильму «{title}»{year}? Выбери от 0 до 10.",
         reply_markup=add_rating_keyboard(),
+    )
+    await state.update_data(
+        rating_prompt_chat_id=rating_prompt.chat.id,
+        rating_prompt_message_id=rating_prompt.message_id,
     )
 
 
@@ -147,7 +161,6 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(
-    AddMovieStates.waiting_for_movie_selection,
     AddMovieCallback.filter(F.action == "s"),
 )
 async def handle_movie_selection(
@@ -261,8 +274,55 @@ async def save_rating(
         )
 
     await state.clear()
-    title = movie.get("title", "Фильм")
-    await message.answer(f"Сохранил: «{title}» — {rating:g}/10.")
+    confirmation = _watched_confirmation(movie, rating)
+    await _collapse_search_card(message, data, confirmation)
+    await _remove_rating_prompt(message, data)
+
+
+async def _collapse_search_card(
+    message: Message,
+    state_data: dict[str, Any],
+    confirmation: str,
+) -> None:
+    chat_id = state_data.get("selected_card_chat_id")
+    message_id = state_data.get("selected_card_message_id")
+    if chat_id is None or message_id is None:
+        await message.answer(confirmation)
+        return
+
+    if state_data.get("selected_card_has_photo"):
+        # Telegram cannot turn a media message into a text message. Replacing the
+        # selected photo card with a short text therefore requires delete + send.
+        await message.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        await message.bot.send_message(chat_id=chat_id, text=confirmation)
+        return
+
+    await message.bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=confirmation,
+        reply_markup=None,
+    )
+
+
+async def _remove_rating_prompt(
+    message: Message,
+    state_data: dict[str, Any],
+) -> None:
+    chat_id = state_data.get("rating_prompt_chat_id")
+    message_id = state_data.get("rating_prompt_message_id")
+    if chat_id is None or message_id is None:
+        return
+    await message.bot.delete_message(chat_id=chat_id, message_id=message_id)
+
+
+def _watched_confirmation(movie: dict[str, Any], rating: int) -> str:
+    title = movie.get("title") or "Фильм"
+    year = f" ({movie['year']})" if movie.get("year") else ""
+    return (
+        f"✅ {title}{year} — оценка {rating}/10, "
+        "добавлен в просмотренные"
+    )
 
 
 def _find_search_result(search_results: list[dict[str, Any]], tmdb_id: int) -> dict[str, Any]:
