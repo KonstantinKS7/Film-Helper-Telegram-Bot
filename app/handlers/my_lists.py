@@ -18,6 +18,7 @@ from app.recommender_settings import (
     MOVIE_RATING_MAX,
     MOVIE_RATING_MIN,
 )
+from app.services import activity
 from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 from app.ui.movie_cards import (
     build_movie_caption,
@@ -248,6 +249,8 @@ async def _mutate_list_movie(
     movie: dict[str, Any],
 ) -> str | None:
     async with async_session() as session:
+        activity_action: str | None = None
+        activity_payload: dict[str, Any] | None = None
         if callback_data.action == "x" and list_type in {"planned", "watched"}:
             await crud.remove_user_movie(
                 session,
@@ -273,6 +276,8 @@ async def _mutate_list_movie(
                 callback_data.movie,
             )
             answer_text = "Фильм снова может появляться в рекомендациях."
+            activity_action = "restored_from_disliked"
+            activity_payload = {"tmdb_id": callback_data.movie}
         elif callback_data.action == "v" and list_type in {"planned", "watched"}:
             if not (
                 MOVIE_RATING_MIN
@@ -289,9 +294,22 @@ async def _mutate_list_movie(
                 rating=callback_data.value,
             )
             answer_text = f"Оценка {callback_data.value}/10 сохранена."
+            activity_action = "marked_watched"
+            activity_payload = {
+                "tmdb_id": callback_data.movie,
+                "rating": callback_data.value,
+                "source": "list",
+            }
         else:
             return None
         await session.commit()
+        if activity_action is not None:
+            await activity.log_activity(
+                user_id,
+                activity_action,
+                activity_payload,
+                session=session,
+            )
         return answer_text
 
 

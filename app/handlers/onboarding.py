@@ -26,6 +26,7 @@ from app.keyboards.menu import main_reply_keyboard
 from app.recommender_settings import (
     GENRE_RATING_NEUTRAL,
 )
+from app.services import activity
 
 
 router = Router(name="onboarding")
@@ -71,7 +72,19 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     async with async_session() as session:
         await ensure_user(session, message)
         already_onboarded = await has_genre_preferences(session, message.from_user.id)
+        is_first_start = not await activity.has_activity(
+            session,
+            message.from_user.id,
+            "start",
+        )
         await session.commit()
+        if is_first_start:
+            await activity.log_activity(
+                message.from_user.id,
+                "start",
+                None,
+                session=session,
+            )
 
     if already_onboarded:
         await message.answer(
@@ -204,6 +217,19 @@ async def _advance_survey(
             excluded_genre_ids,
         )
         await session.commit()
+        await activity.log_activity(
+            callback.from_user.id,
+            "filters_changed",
+            {
+                "filter": "genre_preferences",
+                "preferences": {
+                    genre: int(value)
+                    for genre, value in sorted(preferences.items())
+                },
+                "excluded_genre_ids": sorted(excluded_genre_ids),
+            },
+            session=session,
+        )
 
     await state.clear()
     await callback.message.edit_text(
@@ -292,13 +318,25 @@ async def callback_toggle_excluded_genre(
             session,
             callback.from_user.id,
         )
+        excluded = genre_id not in excluded_genre_ids
         await set_genre_excluded(
             session,
             callback.from_user.id,
             genre_id,
-            excluded=genre_id not in excluded_genre_ids,
+            excluded=excluded,
         )
         await session.commit()
+        await activity.log_activity(
+            callback.from_user.id,
+            "filters_changed",
+            {
+                "filter": "excluded_genres",
+                "genre_id": genre_id,
+                "genre": GENRE_NAME_BY_ID[genre_id],
+                "excluded": excluded,
+            },
+            session=session,
+        )
         excluded_genre_ids = await get_excluded_genre_ids(
             session,
             callback.from_user.id,

@@ -29,6 +29,7 @@ from app.services.recommendation_sessions import (
     get_or_build_recommendation_session,
     session_pool,
 )
+from app.services import activity
 from app.services.tmdb_client import TmdbUnavailableError
 from app.ui.movie_cards import edit_movie_card, send_movie_card
 
@@ -64,8 +65,23 @@ async def cmd_reset_year_filter(message: Message) -> None:
             message.from_user.id,
             message.from_user.username,
         )
+        old_year_from, old_year_to = await crud.get_user_year_filter(
+            session,
+            message.from_user.id,
+        )
         await crud.set_user_year_filter(session, message.from_user.id, None, None)
         await session.commit()
+        if old_year_from is not None or old_year_to is not None:
+            await activity.log_activity(
+                message.from_user.id,
+                "filters_changed",
+                {
+                    "filter": "year",
+                    "from": [old_year_from, old_year_to],
+                    "to": [None, None],
+                },
+                session=session,
+            )
     await message.answer("Фильтр по годам сброшен. Текущая подборка очищена.")
 
 
@@ -118,6 +134,10 @@ async def handle_year_filter_input(message: Message, state: FSMContext) -> None:
             message.from_user.id,
             message.from_user.username,
         )
+        old_year_from, old_year_to = await crud.get_user_year_filter(
+            session,
+            message.from_user.id,
+        )
         await crud.set_user_year_filter(
             session,
             message.from_user.id,
@@ -125,6 +145,17 @@ async def handle_year_filter_input(message: Message, state: FSMContext) -> None:
             year_to,
         )
         await session.commit()
+        if (old_year_from, old_year_to) != (year_from, year_to):
+            await activity.log_activity(
+                message.from_user.id,
+                "filters_changed",
+                {
+                    "filter": "year",
+                    "from": [old_year_from, old_year_to],
+                    "to": [year_from, year_to],
+                },
+                session=session,
+            )
 
     await state.clear()
     await send_recommendation_carousel(
@@ -319,6 +350,13 @@ async def send_recommendation_carousel(
     try:
         async with async_session() as session:
             await crud.get_or_create_user(session, user_id, username)
+            await session.commit()
+            await activity.log_activity(
+                user_id,
+                "recommendations_requested",
+                {"year_from": year_from, "year_to": year_to},
+                session=session,
+            )
             recommendation_session = await get_or_build_recommendation_session(
                 session,
                 user_id,
@@ -384,6 +422,16 @@ async def _rebuild_carousel(
     )
     async with async_session() as session:
         year_from, year_to = await crud.get_user_year_filter(session, user_id)
+        await activity.log_activity(
+            user_id,
+            "recommendations_requested",
+            {
+                "year_from": year_from,
+                "year_to": year_to,
+                "source": "refresh",
+            },
+            session=session,
+        )
         try:
             recommendation_session = await get_or_build_recommendation_session(
                 session,
@@ -477,6 +525,20 @@ async def _apply_movie_action(
         rating=rating,
     )
     await session.commit()
+    activity_action = {
+        "planned": "marked_planned",
+        "disliked": "marked_disliked",
+        "watched": "marked_watched",
+    }[status]
+    payload: dict[str, Any] = {"tmdb_id": tmdb_id, "source": "carousel"}
+    if rating is not None:
+        payload["rating"] = rating
+    await activity.log_activity(
+        callback.from_user.id,
+        activity_action,
+        payload,
+        session=session,
+    )
     await callback.answer(answer_text)
     await _edit_carousel_position(
         callback.message,
@@ -516,6 +578,12 @@ async def _record_actual_show(user_id: int, tmdb_id: int) -> None:
     async with async_session() as session:
         await crud.mark_recommendation_shown(session, user_id, tmdb_id)
         await session.commit()
+        await activity.log_activity(
+            user_id,
+            "recommendation_shown",
+            {"tmdb_id": tmdb_id},
+            session=session,
+        )
 
 
 def _callback_is_current(

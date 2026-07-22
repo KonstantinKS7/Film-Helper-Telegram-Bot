@@ -28,7 +28,8 @@ copy .env.example .env
 
 - `BOT_TOKEN` - токен Telegram-бота
 - `TMDB_API_KEY` - API-ключ TMDB
-- `ADMIN_ID` - Telegram user ID администратора, которому доступна `/users`
+- `ADMIN_ID` - Telegram user ID администратора, которому доступны `/users`,
+  `/stats`, `/user_stats` и `/activity`
 - `DATABASE_PATH` - путь к SQLite-файлу; относительный путь разрешается от корня проекта
 - `TMDB_PROXY_URL` - необязательный HTTP/SOCKS-прокси для запросов к TMDB
 
@@ -76,7 +77,7 @@ python -m app.main
 а затем `filmhelper.db` как значение по умолчанию. Миграция идемпотентна и
 сохраняет старые таблицы с суффиксом `_backup`.
 
-### `shown_recommendations` — автоматически при старте
+### Новые таблицы и `shown_recommendations` — автоматически при старте
 
 Отдельной команды нет. После миграции `user_movies` запустите новую версию:
 
@@ -86,6 +87,7 @@ python -m app.main
 
 Перед polling бот вызывает `create_db()`. Эта startup-миграция автоматически:
 
+- создаёт таблицу `activity_log` и её индексы, если их ещё нет;
 - переименовывает `shown_at` в `last_shown_at`;
 - удаляет дубликаты `(user_id, tmdb_id)`, оставляя самый свежий показ;
 - создаёт UNIQUE index для `(user_id, tmdb_id)`;
@@ -108,5 +110,6 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 - одно-сообщенческие списки просмотренных, планов и дизлайков;
 - общий рендерер карточек и компактные `CallbackData`-клавиатуры;
 - онбординг, жанровый профиль, чёрный список жанров и фильтр по годам.
+- журнал ключевых действий и админская статистика с общей лентой активности.
 
 Подробная схема: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

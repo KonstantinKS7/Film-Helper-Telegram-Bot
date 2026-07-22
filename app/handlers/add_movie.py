@@ -21,6 +21,7 @@ from app.keyboards.inline import (
     add_search_result_keyboard,
 )
 from app.recommender_settings import MOVIE_RATING_MAX, MOVIE_RATING_MIN
+from app.services import activity
 from app.services.tmdb_client import TmdbClient, TmdbUnavailableError
 
 
@@ -84,6 +85,20 @@ async def handle_movie_title(message: Message, state: FSMContext) -> None:
             reply_markup=add_cancel_keyboard(),
         )
         return
+
+    async with async_session() as session:
+        await get_or_create_user(
+            session,
+            message.from_user.id,
+            message.from_user.username,
+        )
+        await session.commit()
+        await activity.log_activity(
+            message.from_user.id,
+            "search_performed",
+            {"query": query},
+            session=session,
+        )
 
     await message.answer("Ищу фильм в TMDB...")
     try:
@@ -234,6 +249,16 @@ async def save_rating(
             rating=rating,
         )
         await session.commit()
+        await activity.log_activity(
+            user_id,
+            "marked_watched",
+            {
+                "tmdb_id": int(movie["tmdb_id"]),
+                "rating": rating,
+                "source": "search",
+            },
+            session=session,
+        )
 
     await state.clear()
     title = movie.get("title", "Фильм")
